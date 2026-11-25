@@ -1,0 +1,27 @@
+{
+  "capturedAt": "2026-11-21",
+  "origin": "T7 链接解析样本表（FR-026/027，AC-026/027）。各形态 2026-11-21 联网实测取证：ryqq 规范形态 200、yqq.html 301→ryqq、taoge.html 302 且 id 保留、music.163.com/playlist/<id>/ 200、163cn.tv 302→y.music.163.com/m/playlist?id=…。样本只含公开歌单 ID 与合成口令文本，不含真实用户数据。",
+  "qq": [
+    { "input": "https://y.qq.com/n/ryqq/playlist/9738752316", "id": "9738752316", "note": "ryqq 规范形态（实测 200）" },
+    { "input": "https://y.qq.com/n/yqq/playlist/9738752316.html", "id": "9738752316", "note": "旧版 yqq 形态（实测 301→ryqq）" },
+    { "input": "https://i.y.qq.com/n2/m/share/details/taoge.html?platform=create&id=9738752316&host=uin", "id": "9738752316", "note": "App 分享 taoge 页 query id（实测 302→playlist.html?id=…）" },
+    { "input": "分享歌单《示例合集》 https://y.qq.com/n/ryqq/playlist/9738752316 (来自@QQ音乐)", "id": "9738752316", "note": "口令文本夹带链接（半角括号）" },
+    { "input": "https://y.qq.com/n/ryqq/playlist/9738752316（来自@QQ音乐）", "id": "9738752316", "note": "全角标点紧贴链接" },
+    { "input": "https://c.y.qq.com/base/fcgi-bin/u?__=SAMPLE01", "short": true, "resolved": "https://i.y.qq.com/n2/m/share/details/taoge.html?id=9738752316", "id": "9738752316", "note": "QQ 短链：分享码会过期（历史样本 404），以重定向落地形态离线验证解析" }
+  ],
+  "netease": [
+    { "input": "https://music.163.com/#/playlist?id=6671216522", "id": "6671216522", "note": "fragment 形态" },
+    { "input": "http://music.163.com/playlist?id=6671216522&userid=1", "id": "6671216522", "note": "http 明文形态（解析层接受，访问时升级 https）" },
+    { "input": "https://y.music.163.com/m/playlist?id=6671216522&userid=1", "id": "6671216522", "note": "短链 302 落地形态（实测）" },
+    { "input": "https://music.163.com/#/my/m/music/playlist?id=6671216522", "id": "6671216522", "note": "App 内跳转 fragment 形态（实测 302）" },
+    { "input": "https://music.163.com/playlist/6671216522/", "id": "6671216522", "note": "路径段形态（实测 200）" },
+    { "input": "分享 歌单《示例歌单》 https://163cn.tv/zoIxm3 (@网易云音乐)", "url": "https://163cn.tv/zoIxm3", "short": true, "resolved": "https://y.music.163.com/m/playlist?id=8725919816&userid=1", "id": "8725919816", "note": "163cn.tv 短链（2026-11-21 实测 302 → y.music.163.com/m/playlist?id=…）" }
+  ],
+  "invalid": [
+    { "input": "https://music.163.com/#/song?id=123", "note": "歌曲页不是歌单" },
+    { "input": "https://y.qq.com/n/ryqq/songDetail/002eDlpu4U223F", "note": "QQ 歌曲页" },
+    { "input": "打开QQ音乐，搜索歌单名字收听", "note": "无链接口令" },
+    { "input": "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "note": "非支持站点" },
+    { "input": "", "note": "空文本" }
+  ]
+}

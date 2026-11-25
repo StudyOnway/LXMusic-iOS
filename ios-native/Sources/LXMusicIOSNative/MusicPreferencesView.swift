@@ -1,0 +1,98 @@
+#if os(iOS) && canImport(SwiftUI)
+import SwiftUI
+
+@MainActor struct MusicPreferencesView: View {
+    @ObservedObject var preferences: MusicPreferences
+    @AppStorage("music.defaultSite") private var defaultSite = MusicStation.aggregate.rawValue
+    @AppStorage("music.showArtwork") private var showArtwork = true
+    @AppStorage("music.playMode") private var playMode = "list"
+    @State private var confirmingClearHistory = false
+    @State private var confirmingClearURLCache = false
+
+    var body: some View {
+        Form {
+            Section("播放") {
+                Picker("播放模式", selection: $playMode) {
+                    Text("顺序").tag("list")
+                    Text("列表循环").tag("listLoop")
+                    Text("单曲循环").tag("singleLoop")
+                    Text("随机").tag("random")
+                    Text("播完停止").tag("none")
+                }
+                Button("清除播放链接缓存", role: .destructive) { confirmingClearURLCache = true }
+            }
+
+            Section {
+                // FR-019：选项文案走用户可读档名（128k/320k/无损/24bit/Hi-Res/全景声/全景声+/母带），
+                // VoiceOver 朗读同名中文名；tag 仍是档位原值，默认选中档不受影响（BR-004）。
+                Picker("播放音质", selection: $preferences.playbackQuality) {
+                    ForEach(MusicQuality.values, id: \.self) { Text(MusicQuality.displayName($0)).tag($0) }
+                }
+                Picker(DownloadCopyMap.pairs["下载音质"] ?? "添加音质", selection: $preferences.downloadQuality) {
+                    ForEach(MusicQuality.values, id: \.self) { Text(MusicQuality.displayName($0)).tag($0) }
+                }
+            } header: {
+                Text("音质")
+            } footer: {
+                Text("播放与\(DownloadCopyMap.pairs["下载音质"] ?? "添加音质")分别保存，在下次请求歌曲时生效。音源不支持所选音质时，优先选择较低音质；没有较低音质时，选择音源支持的最低音质。")
+            }
+
+            Section {
+                MusicStationPicker(name: "默认搜索站点", station: Binding(
+                    get: { MusicStation(rawValue: defaultSite) ?? .aggregate },
+                    set: { defaultSite = $0.rawValue }
+                ))
+                Toggle("显示热门搜索", isOn: $preferences.showHotSearch)
+                Toggle("显示搜索历史", isOn: $preferences.showSearchHistory)
+                Button("清除搜索历史", role: .destructive) { confirmingClearHistory = true }
+                    .disabled(preferences.searchHistory.isEmpty)
+            } header: {
+                Text("搜索")
+            } footer: {
+                Text("关闭搜索历史后不再记录新搜索，已有记录会保留，直到手动清除。")
+            }
+
+            Section("歌曲列表") {
+                Toggle("显示专辑名称", isOn: $preferences.showAlbum)
+                Toggle("显示歌曲时长", isOn: $preferences.showDuration)
+                Toggle("显示封面", isOn: $showArtwork)
+            }
+
+            Section("音源") {
+                // BR-008（T1）：updateAlert 呈现门控，默认开。
+                Toggle("允许音源提示更新", isOn: $preferences.allowSourceUpdateAlert)
+            }
+
+            Section {
+                // 用户 2026-11-24 指令：分享口令检测默认关，设置里可开启。
+                Toggle("检测分享口令", isOn: $preferences.shareClipboardDetection)
+            } header: {
+                Text("分享")
+            } footer: {
+                Text("开启后，启动或回到前台时会读取剪贴板识别本应用生成的分享口令，命中后经确认才执行。")
+            }
+
+            Section("外观") {
+                Picker("主题", selection: $preferences.appearance) {
+                    Text("跟随系统").tag("system")
+                    Text("浅色").tag("light")
+                    Text("深色").tag("dark")
+                }
+            }
+        }
+        .navigationTitle("设置")
+        .alert("清除搜索历史？", isPresented: $confirmingClearHistory) {
+            Button("清除", role: .destructive) { preferences.clearSearchHistory() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这会删除所有已保存的搜索记录。")
+        }
+        .alert("清除播放链接缓存？", isPresented: $confirmingClearURLCache) {
+            Button("清除", role: .destructive) { MusicURLCache.clearAll() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这会删除所有缓存的在线播放链接，下次播放会重新获取。")
+        }
+    }
+}
+#endif

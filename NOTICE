@@ -1,0 +1,28 @@
+LX Music iOS
+Copyright 2026 LX Music iOS contributors.
+
+This is an independently maintained iOS derivative of LX Music Mobile.
+It is not an official iOS release by the upstream maintainers.
+
+Upstream: LX Music Mobile, by lyswhut and contributors
+https://github.com/lyswhut/lx-music-mobile
+Base: v1.9.2, commit 0669d1b6d419967822ff52ec06e50b9613bfd136
+License: Apache License, Version 2.0 (see LICENSE).
+The upstream README's supplementary project agreement is preserved in
+docs/UPSTREAM-AGREEMENT.md.
+
+iOS changes: native SwiftUI interface, native catalog adapters and playback,
+local library, accessibility, JavaScriptCore script host, extended preload,
+resource limits, tests and standalone SwiftPM/xtool packaging.
+
+Embedded console.js and date-polyfill.js originate from HarlonWang's
+quickjs-wrapper, wrapper-android 2.4.0, under Apache-2.0.
+Copyright (c) HarlonWang. Original source notices remain in those files.
+
+The QQ lyrics DES implementation is a direct C adaptation of
+WXRIW/QQMusicDecoder under MIT, Copyright (c) 2023 WXRIW.
+Its complete license is in LICENSES/QQMusicDecoder-MIT.txt.
+
+Third-party marks and music content remain the property of their respective
+owners. This notice does not grant rights to those marks or music content.
+See THIRD_PARTY_NOTICES.md for component paths and pinned source references.

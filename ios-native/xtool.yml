@@ -1,0 +1,5 @@
+version: 1
+bundleID: com.snowfall.music
+# 内置目录使用 HTTPS。部分用户导入的旧版音源只返回 HTTP 音频或脚本服务地址。
+# 个人签名时使用自己开发者账号可用的 Bundle ID。
+infoPath: InfoPlist.plist

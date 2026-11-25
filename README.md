@@ -1,0 +1,75 @@
+# LX Music iOS
+
+基于 LX Music Mobile 上游能力开发的原生 iOS 音乐播放器，使用 Swift、SwiftUI、AVFoundation 和 JavaScriptCore，支持 iOS 15 及以上。
+
+这是独立维护的 iOS 衍生项目，**不是 LX Music 官方发布的 iOS 版本**。感谢 [lyswhut/lx-music-mobile](https://github.com/lyswhut/lx-music-mobile) 及其贡献者。本仓库遵循上游 Apache-2.0 许可，并保留其项目协议和第三方声明。
+
+本仓库提供源码。在线播放需要用户自行导入并启用有权使用的 LX 音源脚本；仓库不提供音源服务、音乐文件或账号凭据。可直接导入自己的本地音频。
+
+## 功能
+
+- 酷我、酷狗、QQ 音乐、网易云音乐、咪咕的搜索、榜单、歌单，以及聚合搜索。
+- 音源脚本的文件或链接导入、预览确认、启停、排序和可用性检测。
+- 原生在线播放、队列、播放模式、定时暂停、后台音频、锁屏控制与 AirPlay。
+- 本地音频导入、下载资料库、歌单和专辑管理、封面与歌词。
+- 播放音质详情，包括可读取的编码、采样率、位深、文件大小与输出设备信息。
+- VoiceOver 操作、大字体布局、焦点恢复与系统分享入口。
+
+各站点接口、音源能力和设备解码支持会影响实际可用功能。音源声明的质量档位不等于实际输出质量。
+
+## 获取与构建
+
+```bash
+git clone https://github.com/3502408704/LXMusic-iOS.git
+cd LXMusic-iOS/ios-native
+swift test
+```
+
+测试需要 Swift 6.0 或更高版本、系统 zlib；脚本协议测试另需 Node.js 18 或更高版本。当前验证环境使用 Swift 6.4.1 和 Node.js 24。macOS 主机需 macOS 14 或更高版本；Linux / WSL 可运行不依赖 Apple 框架的测试。
+
+使用 [xtool](https://github.com/xtool-org/xtool) 构建 iOS 应用：
+
+```bash
+cd LXMusic-iOS/ios-native
+xtool dev build -c release
+```
+
+执行前需按 xtool 文档安装并配置 Swift 工具链和 iOS SDK。签名安装还需要自己的 Apple 开发者配置；详见 [构建、测试和安装](docs/BUILDING.md)。`swift test` 构建的是测试宿主，不能代替 iPhone 应用构建。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `ios-native/Package.swift` | SwiftPM 包与资源声明 |
+| `ios-native/Sources/LXMusicIOSNative/` | SwiftUI 界面、目录、播放、资料库与音源管理 |
+| `ios-native/Sources/LXUserApiEngine/` | JavaScriptCore 宿主、zlib 桥和歌词解码 |
+| `ios-native/Tests/` | 原生回归测试与离线夹具 |
+| `tools/smoke-matrix/` | 原生测试调用的 Node.js 音源协议工具 |
+| `docs/` | 构建说明、来源与验证记录 |
+| `LICENSES/` | 第三方组件许可原文 |
+
+应用入口为 `ios-native/Sources/LXMusicIOSNative/LXMusicIOSNativeMain.swift`。本仓库仅包含独立原生 iOS 应用及其必要工具，不需要 React Native、Android 工程、npm 安装或 CocoaPods。
+
+## 使用说明
+
+1. 安装自己签名的构建，打开应用。
+2. 使用系统文件分享导入本地音频，或在音源管理中导入自己信任的 LX 脚本。
+3. 对音源确认预览后选择启用，再搜索歌曲并播放。
+4. 在资料库管理本地文件和歌单，在播放页查看歌词、队列和音质详情。
+
+音源脚本会执行 JavaScript 并可发起网络请求。只导入信任的脚本；不要在 Issue 中上传带密钥的脚本、完整临时播放链接或个人资料。当前运行时对网络、日志、计时器等设有限额，但无法可靠强制终止脚本内部的无限循环。
+
+## 参与贡献
+
+请在 [本仓库 Issues](https://github.com/3502408704/LXMusic-iOS/issues) 反馈 iOS 问题，说明系统版本、应用版本、复现步骤、预期和实际结果。日志需要脱敏。iOS 衍生版本的问题由本仓库维护者处理。
+
+提交修改前运行 `cd ios-native && swift test`。修改界面或音频行为时，同时验证真实 iPhone 上的 VoiceOver、大字体、后台播放和音频路由。不要提交签名证书、描述文件、IPA、账号密钥、用户脚本或原始诊断日志。贡献沿用本项目许可，第三方代码需保留其原始许可和来源。
+
+## 许可与致谢
+
+- 项目源码以 [Apache License 2.0](LICENSE) 发布；原作者与贡献者的权利和署名予以保留。
+- 上游 README 另有补充项目协议，本项目保留并遵循其声明，原文见 [上游项目协议](docs/UPSTREAM-AGREEMENT.md)。不能仅凭 GitHub 的许可证标签忽略这份文件。
+- [NOTICE](NOTICE) 与 [第三方许可说明](THIRD_PARTY_NOTICES.md) 记录来源、改动和适用范围。MIT 组件继续保留 MIT 许可。
+- 平台名称、商标、封面、歌词及音频属于各自权利人，源码许可不授予这些内容的使用权。请尊重版权、支持正版，并遵守服务条款及适用法律。
+
+更多来源信息见 [上游关系与迁移说明](docs/UPSTREAM.md)，本次验证结果见 [验证记录](docs/VALIDATION.md)。

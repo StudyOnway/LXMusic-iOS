@@ -1,0 +1,30 @@
+{
+  "capturedAt": "2026-11-21",
+  "origin": "聆澜音源实测探针（T2 取链结果校验，BR-003 / AC-006..009）",
+  "bareDomain": {
+    "site": "tx",
+    "quality": "flac24bit",
+    "url": "https://aqqmusic.tc.qq.com/",
+    "probe": {
+      "httpStatus": 403,
+      "note": "脚本返回 code=200 + 裸域名 URL；AVPlayer 直连 HEAD 403，用户看到无法打开"
+    }
+  },
+  "kwFailureEnvelope": {
+    "site": "kw",
+    "quality": "flac24bit",
+    "envelope": {
+      "code": 500,
+      "message": "local responded with status 500 or no URL"
+    },
+    "note": "脚本后端 code=500 包络：无可用 URL，回包侧抛错，不产生直链"
+  },
+  "validFlac": {
+    "site": "tx",
+    "quality": "flac",
+    "url": "https://aqqmusic.tc.qq.com/F000003Qui1q2u1Zho.flac?guid=…&vkey=…",
+    "contentType": "audio/x-ogg",
+    "headMagic": "fLaC",
+    "note": "正常直链：Content-Type 标 audio/x-ogg 与实际内容不符（QQ CDN 常态），归因必须依赖头部魔数嗅探"
+  }
+}

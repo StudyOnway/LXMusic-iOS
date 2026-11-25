@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.bin -text
+*.flac -text
+*.mp3 -text
+*.m4a -text
+*.wav -text
