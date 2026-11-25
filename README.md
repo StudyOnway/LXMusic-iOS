@@ -19,22 +19,30 @@
 
 ## 获取与构建
 
+**macOS 可以直接使用本机 Xcode 的 Swift 工具链和 iOS SDK 原生编译本项目。** Ubuntu / Linux 是另一条交叉编译路径；Windows 可通过 WSL 使用这条路径。项目不依赖 Ubuntu。
+
+在 Mac 上先安装并初始化完整 Xcode，再安装 xtool 和供脚本测试使用的 Node.js：
+
+```bash
+brew install xtool-org/tap/xtool node
+xcrun --sdk iphoneos --show-sdk-path
+xcrun swift --version
+```
+
+随后获取源码、测试并构建 iOS 应用：
+
 ```bash
 git clone https://github.com/3502408704/LXMusic-iOS.git
 cd LXMusic-iOS/ios-native
 swift test
-```
-
-测试需要 Swift 6.0 或更高版本、系统 zlib；脚本协议测试另需 Node.js 18 或更高版本。当前验证环境使用 Swift 6.4.1 和 Node.js 24。macOS 主机需 macOS 14 或更高版本；Linux / WSL 可运行不依赖 Apple 框架的测试。
-
-使用 [xtool](https://github.com/xtool-org/xtool) 构建 iOS 应用：
-
-```bash
-cd LXMusic-iOS/ios-native
 xtool dev build -c release
 ```
 
-执行前需按 xtool 文档安装并配置 Swift 工具链和 iOS SDK。签名安装还需要自己的 Apple 开发者配置；详见 [构建、测试和安装](docs/BUILDING.md)。`swift test` 构建的是测试宿主，不能代替 iPhone 应用构建。
+最低运行系统为 iOS 15；**编译完整 iOS 应用需包含 iOS 26 或更新 SDK 的 Xcode / 工具链**，因为源码使用了受系统版本判断保护的 iOS 26 界面 API。`Package.swift` 的 Swift tools 6.0 声明不代表任意 Swift 6.0 / 旧版 Xcode 都能编译当前 UI。
+
+macOS 版本需同时满足所用 Xcode 和包内 macOS 14 测试目标的要求；Node.js 18+ 用于脚本协议测试。Ubuntu / WSL 需另外配置 Swift 工具链、系统 zlib 和用于交叉编译的 iOS SDK。当前实际验证环境为 Ubuntu 24.04 / WSL、Swift 6.4.1、Node.js 24.22.2；macOS 步骤已核对 xtool 官方文档，本次未在 Mac 上实测。
+
+详细的 macOS 与 Ubuntu 步骤、签名和 Xcode 工程说明见 [构建、测试和安装](docs/BUILDING.md)。`swift test` 运行主机测试，`xtool dev build` 使用平台工具链组装 iOS App；签名安装需使用自己的 Apple 开发者配置。
 
 ## 目录
 

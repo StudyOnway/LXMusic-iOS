@@ -17,4 +17,23 @@
 
 本次为源码开源发布。iOS 构建未签名，未上传 App Store Connect / TestFlight；没有执行真机 VoiceOver、AirPlay、后台播放或实际出声验收。Linux 条件编译不会执行仅限 Apple 框架的测试分支。
 
+## 公开仓库凭据复查
+
+2026-11-25 对公开仓库的完整历史进行复查。检查时远程只有 `main` 分支、初始提交 `d601fdfb13638d7c8782ccaab548c5a06e617c4b`，无标签、Release 附件或 Actions 构建附件；GitHub API 返回的提交与本地一致。
+
+| 证据 | 结论与处理 |
+| --- | --- |
+| 官方 Gitleaks 8.30.1，下载包 SHA-256 与官方校验文件一致；扫描 `--all --full-history`，启用解码与归档检查，输出完全脱敏 | 扫描 1 个提交、约 1.44 MB，0 命中 |
+| 全部 191 个受跟踪文件与历史路径 | 未发现签名私钥、证书、描述文件、环境凭据文件、IPA 或个人发布脚本；原工作区历史未导入 |
+| `user-api-preload.js` 的 `privateKeyStart` / `privateKeyEnd` | 只有 PEM 格式标记字符串，无私钥数据；保留协议功能 |
+| 歌词测试的 `fixture-access-key`，以及歌曲解码固定常量 | 合成测试值或公开格式常量，不是 Apple 构建或发布凭据；保留测试与互操作功能 |
+
+该结论表示在已扫描的公开历史与已核对位置未发现构建或发布凭据，不是对所有未知秘密格式的绝对保证。现有 `.gitignore` 已排除 `.p8`、`.p12`、`.pfx`、`.pem`、`.key`、描述文件、`.env`、IPA 和构建产物；之后的提交仍需维持这些边界。
+
+## macOS 构建说明核对
+
+已根据 xtool 官方 macOS 安装文档及其 `BuildSettings.swift` 核对：macOS 直接通过 `xcrun` 选择本机 Apple Swift 工具链，并使用 Xcode 提供的 iOS SDK，不要求 Ubuntu。构建文档新增 macOS 准备、编译、签名和 Xcode 工程边界说明，Ubuntu / WSL 另列为可选路径。
+
+本次仅修改文档，检查 Markdown 相对链接和 Git 差异格式；未重复执行应用测试或编译，也未把此前的 Ubuntu 编译结果写成 macOS 实测结果。
+
 运行时已知限制：JavaScriptCore 不能可靠强制终止脚本内部的无限循环。音源需由用户自行选择信任的脚本。公开源码及本次测试通过不代表所有网络接口、脚本和设备组合均已验收。
