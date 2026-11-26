@@ -184,13 +184,18 @@ struct MusicAlbumHeader: View {
     var quality: String? = nil
     /// 艺人名点击；artist 为空时调用方传 nil（名字缺失不可点）。
     let openArtist: (() -> Void)?
+    var removeAlbum: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 6) {
             MusicAlbumCoverView(artwork: artwork, cachedFile: cachedFile, size: coverWidth)
-            Text(title).font(.title2.bold()).multilineTextAlignment(.center)
+            let heading = Text(title).font(.title2.bold()).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
+            if let removeAlbum {
+                heading.accessibilityAction(named: "移除专辑", removeAlbum)
+                    .contextMenu { Button("移除专辑", role: .destructive, action: removeAlbum) }
+            } else { heading }
             if !artist.isEmpty {
                 if let openArtist {
                     Button(action: openArtist) {
@@ -265,6 +270,7 @@ struct MusicAlbumPlayPills: View {
 @available(iOS 15, *)
 @MainActor
 struct MusicAlbumTrackRow: View {
+    @EnvironmentObject private var session: MusicSession
     @Environment(\.sizeCategory) private var size
     let item: CatalogItem
     let index: Int
@@ -304,6 +310,7 @@ struct MusicAlbumTrackRow: View {
                 .accessibilityLabel(label)
                 .accessibilityValue(state ?? "")
                 .accessibilityHint("播放歌曲")
+                .musicSongActions(item, library: session.library, play: play)
             if failed {
                 Button(action: retry) {
                     Image(systemName: "arrow.clockwise").frame(minWidth: 44, minHeight: 44)
@@ -563,7 +570,7 @@ struct MusicAlbumDetailScreen: View {
 // MARK: 资料库专辑页（AC-012/AC-016，Apple Music 版式）
 
 /// 资料库专辑页：与在线页同版式（大封面/居中标题/可点艺人/信息行/编号曲目行封面）；
-/// 「继续添加」与「移除」收进右上 ••• 菜单（与在线页一致方案），移除保留确认弹窗。
+/// 标题提供移除动作，未完成专辑提供继续添加按钮；移除保留确认弹窗。
 @available(iOS 15, *)
 @MainActor
 struct MusicLibraryAlbumScreen: View {
@@ -585,10 +592,6 @@ struct MusicLibraryAlbumScreen: View {
     private var progress: MusicAlbumProgress { MusicAlbumProgress(record?.tracks ?? []) }
     /// 专辑最高音质徽标（T9）：整张已入库曲目 LX types 取最高档；全无档不显示。
     private var albumQuality: String? { MusicAlbumQuality.highest(across: record?.tracks.map(\.item) ?? []) }
-    private var menuActions: [MusicAlbumMenuAction] {
-        MusicAlbumMenuAction.menuActions(hasRecord: true, isComplete: progress.isComplete,
-                                         downloading: downloading).filter { $0 != .share && $0 != .add }
-    }
     private var currentTrackTitle: String? {
         guard let id = albums.downloadingTrackID else { return nil }
         return record?.tracks.first(where: { $0.item.id == id })?.item.title
@@ -609,7 +612,10 @@ struct MusicLibraryAlbumScreen: View {
                                          quality: albumQuality,
                                          openArtist: record.artist.isEmpty ? nil : {
                                              openArtist(record)
-                                         })
+                                         }, removeAlbum: { confirmRemoval = true })
+                        if !downloading, progress.needsDownload {
+                            Button("继续添加") { resumeDownload() }
+                        }
                         if downloading {
                             MusicAlbumDownloadProgress(progress: progress, currentTitle: currentTrackTitle)
                         }
@@ -638,11 +644,6 @@ struct MusicLibraryAlbumScreen: View {
             }
         }
         .navigationTitle(record?.title ?? "专辑").navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if !menuActions.isEmpty { overflowMenu }
-            }
-        }
         .background(artistLink)
         .task(id: albumID) { await loadPublishYear() }
         .confirmationDialog("移除专辑《\(record?.title ?? "")》？", isPresented: $confirmRemoval, titleVisibility: .visible) {
@@ -650,25 +651,6 @@ struct MusicLibraryAlbumScreen: View {
             Button("取消", role: .cancel) {}
         } message: { Text("将从资料库移除这张专辑及其已添加的全部音频文件。") }
         .miniPlayerInset()
-    }
-
-    // MARK: ••• 菜单（与在线页一致方案；资料库无添加/共享语境，只留继续添加与移除）
-
-    @ViewBuilder private var overflowMenu: some View {
-        Menu {
-            ForEach(menuActions, id: \.self) { action in
-                switch action {
-                case .resume:
-                    Button { resumeDownload() } label: { Label(action.title, systemImage: "arrow.down.circle") }
-                case .remove:
-                    Button(role: .destructive) { confirmRemoval = true } label: { Label(action.title, systemImage: "trash") }
-                default:
-                    EmptyView()
-                }
-            }
-        } label: {
-            Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44)
-        }.accessibilityLabel("更多选项")
     }
 
     // MARK: 艺人跳转（FR-020）：决策输入取首条曲目 fields（记录不存 fields）
@@ -766,6 +748,10 @@ struct MusicLibraryAlbumsSection: View {
     @ObservedObject var albums: MusicAlbumStore
     let play: (CatalogItem, [CatalogItem]) -> Void
     @Environment(\.sizeCategory) private var size
+    @State private var removing: MusicAlbumRecord?
+    @State private var confirmRemoval = false
+    @State private var failure: String?
+    @AccessibilityFocusState private var focusedAlbum: String?
 
     var body: some View {
         Section("专辑") {
@@ -781,6 +767,19 @@ struct MusicLibraryAlbumsSection: View {
                 .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
             }
         }
+        .confirmationDialog("移除专辑《\(removing?.title ?? "")》？", isPresented: $confirmRemoval, titleVisibility: .visible) {
+            Button("移除专辑", role: .destructive) {
+                guard let record = removing else { return }
+                do {
+                    try albums.removeAlbum(record.id)
+                    focusedAlbum = store.albumRecords.first?.id
+                    SystemAccessibilityAnnouncer().announce("已移除专辑：\(record.title)")
+                } catch { failure = error.localizedDescription }
+                removing = nil
+            }
+            Button("取消", role: .cancel) { focusedAlbum = removing?.id; removing = nil }
+        } message: { Text("将从资料库移除这张专辑及其已添加的全部音频文件。") }
+        .musicPlaylistError($failure)
     }
 
     private func cell(_ record: MusicAlbumRecord) -> some View {
@@ -798,6 +797,9 @@ struct MusicLibraryAlbumsSection: View {
         .accessibilityLabel("专辑《\(record.title)》，\(record.artist)")
         .accessibilityValue(progress.summary)
         .accessibilityHint("查看专辑")
+        .accessibilityFocused($focusedAlbum, equals: record.id)
+        .accessibilityAction(named: "移除专辑") { removing = record; confirmRemoval = true }
+        .contextMenu { Button("移除专辑", role: .destructive) { removing = record; confirmRemoval = true } }
     }
 }
 

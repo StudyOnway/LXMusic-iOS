@@ -155,6 +155,7 @@ struct AlbumTokenLink: Hashable, Sendable {
 enum ShareTokenHit: Hashable, Sendable {
     case song(SongTokenLink)
     case album(AlbumTokenLink)
+    case stream(MusicStreamShare)
 
     init?(url: URL) {
         if let song = SongTokenLink(url: url) { self = .song(song) }
@@ -167,6 +168,7 @@ enum ShareTokenHit: Hashable, Sendable {
         switch self {
         case .song(let link): return link.fingerprint
         case .album(let link): return link.fingerprint
+        case .stream(let link): return link.fingerprint
         }
     }
 }
@@ -185,6 +187,7 @@ enum ShareToken {
     /// 新格式 URL 不携带 name/singer：显示名从链接前的口令纯文本（《歌名》- 歌手）回填；
     /// 旧格式 URL 带参数时优先用 URL 值，仅缺失字段回填。
     static func extract(from text: String) -> ShareTokenHit? {
+        if let stream = MusicStreamShare.extract(from: text) { return .stream(stream) }
         let whole = NSRange(text.startIndex..., in: text)
         guard let match = linkPattern.firstMatch(in: text, range: whole),
               let range = Range(match.range, in: text),

@@ -89,13 +89,14 @@ enum MusicShareClipboard {
                 ? "检测到外部分享的歌曲《\(link.name)》"
                 : "检测到外部分享的歌曲《\(link.name)》- \(link.singer)"
         case .album(let link): "检测到外部分享的专辑《\(link.name)》"
+        case .stream(let link): "播放分享的歌曲《\(link.name)》\(link.singer.isEmpty ? "" : " - " + link.singer)？临时链接可能过期。"
         }
     }
 
     /// 确认按钮文案（T15）：统一「确定」——歌曲现场解析播放，专辑进入详情页。
     static func confirmationActionTitle(for hit: ShareTokenHit) -> String {
         switch hit {
-        case .song, .album: "确定"
+        case .song, .album, .stream: "确定"
         }
     }
 }
@@ -259,6 +260,9 @@ final class MusicShareClipboardCenter: ObservableObject {
             case .album(let link):
                 ShareClipboardLog.confirmAction(kind: "album", fingerprint: hit.fingerprint)
                 session.panel = .album(link.catalogItem)
+            case .stream(let link):
+                let item = link.catalogItem
+                session.play(item, in: [item])
             }
         }
     }
@@ -305,14 +309,34 @@ extension View {
 }
 
 extension MusicSession {
-    /// 分享歌曲（FR-010）：生成逐字口令写入剪贴板 + 播报。BR-002 已按用户 2026-11-20
-    /// 现场修订：不再把口令记入会话生成集——复制自己分享的口令回来也必须弹确认框；
-    /// 同一条口令只提示一次由已提示集保证（检测命中即 markPrompted，跨会话持久化）。
-    /// 反馈沿用应用现有成功播报惯例（VoiceOver 可达）。
+    /// 在线歌曲解析新临时链接并复制歌名、歌手；纯本地音频走系统文件分享。
     func shareSong(_ item: CatalogItem) {
-        guard let token = SongTokenLink(item: item) else { return }
-        UIPasteboard.general.string = token.text
-        SystemAccessibilityAnnouncer().announce("口令已复制")
+        if item.key.hasPrefix("local:") {
+            guard let url = library.localURL(for: item) else {
+                error = "音频文件不可用，无法分享。"
+                SystemAccessibilityAnnouncer().announce(error!)
+                return
+            }
+            panel = .shareFile(url)
+            return
+        }
+        SystemAccessibilityAnnouncer().announce("正在获取分享链接")
+        Task {
+            do {
+                let url: URL
+                if let shared = MusicStreamShare.playbackURL(for: item) { url = shared }
+                else { url = try await scripts.musicURLInfo(for: item, quality: preferences.playbackQuality,
+                                                           allowRotation: preferences.autoSwitchSource).url }
+                guard let share = MusicStreamShare(name: item.title, singer: item.subtitle, url: url) else {
+                    throw MusicLibraryError.invalidURL
+                }
+                UIPasteboard.general.string = share.text
+                SystemAccessibilityAnnouncer().announce("歌曲和临时播放链接已复制")
+            } catch {
+                self.error = "分享失败：\(error.localizedDescription)"
+                SystemAccessibilityAnnouncer().announce(self.error!)
+            }
+        }
     }
 }
 #endif

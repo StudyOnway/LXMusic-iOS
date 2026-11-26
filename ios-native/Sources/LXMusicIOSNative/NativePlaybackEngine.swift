@@ -74,11 +74,62 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     private var player: AVPlayer?
     private let observations = PlaybackObservations()
+    private let preparation = PlaybackObservations()
+    private var preparedItem: QueueItem?
+    private var preparedMetadata: PlaybackAudioDiagnostics?
     private let loadAudioMetadata: @MainActor @Sendable (AVAsset) async -> PlaybackAudioDiagnostics
 
     init(loadAudioMetadata: (@MainActor @Sendable (AVAsset) async -> PlaybackAudioDiagnostics)? = nil) {
         self.loadAudioMetadata = loadAudioMetadata ?? Self.readAudioMetadata
         super.init()
+    }
+
+    func hasPrepared(id: String, url: URL) -> Bool {
+        preparedItem?.id == id && preparedItem?.url == url && preparation.player != nil
+    }
+
+    func cancelPrepared() {
+        preparation.player?.cancelPendingPrerolls()
+        preparation.player?.pause()
+        preparation.remove()
+        preparedItem = nil
+        preparedMetadata = nil
+    }
+
+    private func makePlayer(for item: QueueItem) -> AVPlayer {
+        let playerItem = AVPlayerItem(url: item.url)
+        playerItem.preferredForwardBufferDuration = item.url.isFileURL ? 0 : 10
+        playerItem.preferredPeakBitRate = 0
+        playerItem.audioTimePitchAlgorithm = .spectral
+        let player = AVPlayer(playerItem: playerItem)
+        player.automaticallyWaitsToMinimizeStalling = true
+        return player
+    }
+
+    func prepareNext(_ item: QueueItem) {
+        if hasPrepared(id: item.id, url: item.url) { return }
+        cancelPrepared()
+        preparedItem = item
+        let player = makePlayer(for: item)
+        preparation.player = player
+        preparation.statusObservation = player.observe(\.status, options: [.initial, .new]) { [weak self] player, _ in
+            Task { @MainActor [weak self] in
+                guard let self, preparation.player === player else { return }
+                if player.status == .failed { cancelPrepared(); return }
+                guard player.status == .readyToPlay, preparation.metadataTask == nil,
+                      let asset = player.currentItem?.asset else { return }
+                // preroll 要求 readyToPlay 且 rate 为零；它不会提前发声。
+                player.preroll(atRate: Float(rate), completionHandler: nil)
+                preparation.metadataTask = Task { [weak self, loadAudioMetadata] in
+                    let metadata = await loadAudioMetadata(asset)
+                    guard !Task.isCancelled, let self, preparation.player === player else { return }
+                    preparedMetadata = metadata
+                    let enriched = await Self.enrichAudioMetadata(metadata, asset: asset)
+                    guard !Task.isCancelled, preparation.player === player else { return }
+                    preparedMetadata = enriched
+                }
+            }
+        }
     }
 
     func playQueue(_ items: [QueueItem], startIndex: Int = 0) {
@@ -99,15 +150,13 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         preparingAudio = true
         hasActivatedSession = false
         audioDiagnostics = PlaybackAudioDiagnostics()
-        let playerItem = AVPlayerItem(url: item.url)
-        // Keep a short reserve for network jitter; zero peak bitrate leaves native adaptation uncapped.
-        playerItem.preferredForwardBufferDuration = item.url.isFileURL ? 0 : 10
-        playerItem.preferredPeakBitRate = 0
-        let player = AVPlayer(playerItem: playerItem)
-        player.automaticallyWaitsToMinimizeStalling = true
-        // rate≠1 时需时间_pitch 算法保音质：spectral 变速不变调且音质最佳（iOS 10+），
-        // CPU 开销换音质，单曲引擎场景可接受。
-        player.currentItem?.audioTimePitchAlgorithm = .spectral
+        let warmed = hasPrepared(id: item.id, url: item.url) ? preparation.player : nil
+        let metadata = warmed == nil ? nil : preparedMetadata
+        // 移交同一个播放器，保留已缓冲的音频；只撤销预备阶段的观察者。
+        if warmed != nil { preparation.player = nil }
+        cancelPrepared()
+        let player = warmed ?? makePlayer(for: item)
+        player.cancelPendingPrerolls()
         self.player = player
         observations.player = player
         state = .buffering
@@ -147,7 +196,9 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, generation == token else { return }
                 if status == .failed { failPlayback(message, generation: token) }
-                else if status == .readyToPlay { prepareAudio(generation: token) }
+                else if status == .readyToPlay {
+                    prepareAudio(generation: token, initialMetadata: metadata)
+                }
             }
         }
         observations.failureObserver = NotificationCenter.default.addObserver(
@@ -224,7 +275,8 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         play(at: index - 1)
     }
 
-    func stop() {
+    func stop(preservingPreparation: Bool = false) {
+        if !preservingPreparation { cancelPrepared() }
         generation = UUID()
         wantsPlayback = false
         preparingAudio = false
@@ -242,11 +294,14 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     // MARK: 内部
 
-    private func prepareAudio(generation token: UUID) {
+    private func prepareAudio(generation token: UUID, initialMetadata: PlaybackAudioDiagnostics? = nil) {
         guard preparingAudio, observations.metadataTask == nil, let item = player?.currentItem else { return }
         let asset = item.asset
+        if let initialMetadata { receiveAudioMetadata(initialMetadata, generation: token) }
         observations.metadataTask = Task { [weak self, loadAudioMetadata] in
-            let metadata = await loadAudioMetadata(asset)
+            let metadata: PlaybackAudioDiagnostics
+            if let initialMetadata { metadata = initialMetadata }
+            else { metadata = await loadAudioMetadata(asset) }
             guard !Task.isCancelled, self?.generation == token, self?.state != .failed else { return }
             self?.receiveAudioMetadata(metadata, generation: token)
             let enriched = await Self.enrichAudioMetadata(metadata, asset: asset)
@@ -255,6 +310,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
             self?.observations.metadataTask = nil
         }
         // Diagnostic reads must not indefinitely hold a ready-to-play stream at the start.
+        guard preparingAudio else { return }
         observations.preparationTimeoutTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 1_500_000_000) }
             catch { return }
@@ -395,7 +451,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         if let index = currentIndex, index + 1 < queue.count {
             play(at: index + 1)
         } else {
-            stop()
+            stop(preservingPreparation: true)
             onFinish?()
         }
     }

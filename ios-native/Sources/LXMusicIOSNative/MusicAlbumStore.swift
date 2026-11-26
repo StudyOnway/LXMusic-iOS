@@ -52,7 +52,7 @@ private func systemCoverFetch(_ url: URL) async throws -> (data: Data, fileExten
 @MainActor
 final class MusicAlbumStore {
     /// 曲目音频地址解析：入参是曲目与其应当使用的音质。
-    typealias URLResolve = @Sendable (CatalogItem, String) async throws -> URL
+    typealias URLResolve = @Sendable (CatalogItem, String) async throws -> (url: URL, quality: String?)
     /// 专辑封面抓取：返回字节与文件扩展名。
     typealias CoverFetch = @Sendable (URL) async throws -> (data: Data, fileExtension: String)
 
@@ -141,6 +141,7 @@ final class MusicAlbumStore {
     /// 整张移除：级联删除曲目音频与资料库条目（「已下载」列表随之同步）、删除专辑
     /// 记录与封面缓存。
     func removeAlbum(_ albumID: String) throws {
+        guard downloadingAlbumID != albumID else { throw MusicScriptError("专辑正在添加，请完成后再移除。") }
         let cover = albumCoverLocation(albumID)
         try library.removeAlbum(id: albumID)
         if let cover { try? FileManager.default.removeItem(at: cover) }
@@ -186,8 +187,8 @@ final class MusicAlbumStore {
         downloadingTrackID = item.id
         defer { if downloadingTrackID == item.id { downloadingTrackID = nil } }
         do {
-            let url = try await resolve(item, quality())
-            try await library.download(item, from: url)
+            let resolved = try await resolve(item, quality())
+            try await library.download(item, from: resolved.url, quality: resolved.quality)
             try library.setAlbumTrackState(albumID: albumID, itemID: item.id, state: .downloaded)
             await persistDownloadedMedia(item)
             return nil

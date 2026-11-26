@@ -10,6 +10,14 @@ import XCTest
         return defaults
     }
 
+    func testNaturalTransitionDefaultsOnAndPersistsUserChoice() throws {
+        let defaults = try defaults()
+        let preferences = MusicPreferences(defaults: defaults)
+        XCTAssertTrue(preferences.naturalTransition)
+        preferences.naturalTransition = false
+        XCTAssertFalse(MusicPreferences(defaults: defaults).naturalTransition)
+    }
+
     func testDefaultsPreserveNativeHotSearchAndExistingKeys() async throws {
         let defaults = try defaults()
         defaults.set("wy", forKey: "music.defaultSite")

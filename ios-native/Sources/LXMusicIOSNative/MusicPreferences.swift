@@ -74,6 +74,13 @@ enum MusicQuality {
     #if canImport(Combine)
     @Published
     #endif
+    var naturalTransition: Bool {
+        didSet { defaults.set(naturalTransition, forKey: "music.naturalTransition") }
+    }
+
+    #if canImport(Combine)
+    @Published
+    #endif
     var showHotSearch: Bool {
         didSet { defaults.set(showHotSearch, forKey: "music.showHotSearch") }
     }
@@ -168,6 +175,7 @@ enum MusicQuality {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        naturalTransition = defaults.object(forKey: "music.naturalTransition") as? Bool ?? true
         playbackQuality = MusicQuality.normalized(defaults.string(forKey: "music.playbackQuality") ?? "128k")
         downloadQuality = MusicQuality.normalized(defaults.string(forKey: "music.downloadQuality") ?? "128k")
         // Preserve the native app's existing hot-search visibility; upstream defaults to hidden.

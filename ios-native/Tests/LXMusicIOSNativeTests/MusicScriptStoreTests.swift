@@ -559,6 +559,27 @@ private final class ScriptURLProtocol: URLProtocol {
 
     /// AC-007 播放联动回调：停用/删除最近播放源时触发（被移源、按 nextEnabledSource 语义的接续源）；
     /// 其他源不触发；无接续源带 nil。
+    func testPrefetchDoesNotReplaceTheCurrentPlaybackSource() async throws {
+        var hosts = [ScriptTestHost]()
+        let store = MusicScriptStore(file: try location()) {
+            let host = ScriptTestHost(); hosts.append(host); return host
+        }
+        let current = try script("Current")
+        let next = try script("Next")
+        try await store.enable(current)
+        try await store.enable(next)
+        hosts[0].sent = { _, req in hosts[0].reply(req, value: "https://media.example/current.mp3") }
+        hosts[1].sent = { _, req in hosts[1].reply(req, value: "https://media.example/next.mp3") }
+        _ = try await store.musicURLInfo(for: item, startingFrom: current)
+        _ = try await store.musicURLInfo(for: item, startingFrom: next, markAsUsed: false)
+        var removed: [UUID] = []
+        store.onActiveSourceRemoved = { source, _ in removed.append(source.id) }
+        try store.disable(next.id)
+        XCTAssertTrue(removed.isEmpty)
+        try store.disable(current.id)
+        XCTAssertEqual(removed, [current.id])
+    }
+
     func testDisableOrRemoveLastPlayedSourceFiresHandoffWithRotationSuccessor() async throws {
         var hosts = [ScriptTestHost]()
         let store = MusicScriptStore(file: try location()) {

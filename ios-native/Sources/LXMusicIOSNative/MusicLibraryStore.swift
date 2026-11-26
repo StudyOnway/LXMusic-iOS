@@ -60,6 +60,7 @@ final class MusicLibraryStore {
         // 可选解码为 nil（无文件）；编码时 nil 字段整体省略，清单保持紧凑。
         var artworkFile: String?
         var lyricFile: String?
+        var quality: String?
     }
 
     private struct Index: Codable {
@@ -89,6 +90,7 @@ final class MusicLibraryStore {
     var downloaded: [CatalogItem] { index.entries.filter { $0.origin == .download }.map(\.item) }
     var imported: [CatalogItem] { index.entries.filter { $0.origin == .imported }.map(\.item) }
     var playlists: [MusicLibraryPlaylist] { index.playlists }
+    func contains(_ item: CatalogItem) -> Bool { index.entries.contains { $0.item.id == item.id } }
     var fileLocations: [String: MusicLibraryFileLocations] {
         Dictionary(index.entries.map { entry in
             (entry.item.id, MusicLibraryFileLocations(
@@ -164,13 +166,18 @@ final class MusicLibraryStore {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
 
-    func localURL(for item: CatalogItem) -> URL? {
+    func localURL(for item: CatalogItem, quality: String? = nil) -> URL? {
         guard let entry = index.entries.first(where: { $0.item.id == item.id }) else { return nil }
+        if let quality, entry.origin == .download, entry.quality != quality { return nil }
         let url = media.appendingPathComponent(entry.file.name)
         return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true ? url : nil
     }
 
-    func download(_ item: CatalogItem, from url: URL) async throws {
+    func downloadedQuality(for item: CatalogItem) -> String? {
+        index.entries.first { $0.item.id == item.id }?.quality
+    }
+
+    func download(_ item: CatalogItem, from url: URL, quality: String? = nil) async throws {
         try requireWritable()
         guard item.kind == .song, !item.key.hasPrefix("local:") else { throw MusicLibraryError.notSong }
         guard ["https", "http"].contains(url.scheme?.lowercased()), url.host != nil else {
@@ -187,7 +194,8 @@ final class MusicLibraryStore {
             template: MusicPreferences.downloadFileNameTemplate(),
             title: item.title, artist: item.subtitle)
         let file = try await MusicLibraryAudio.stage(temporary, in: media, response: http, preferredName: preferredName)
-        try install(Entry(origin: .download, item: item, file: file))
+        try install(Entry(origin: .download, item: item, file: file,
+                          quality: quality.flatMap { MusicQuality.values.contains($0) ? $0 : nil }))
     }
 
     @discardableResult
@@ -247,6 +255,11 @@ final class MusicLibraryStore {
             try commit { next in
                 next.entries.removeAll { $0.item.id == entry.item.id }
                 next.entries.insert(entry, at: 0)
+                for i in next.albums.indices {
+                    for j in next.albums[i].tracks.indices where next.albums[i].tracks[j].id == entry.item.id {
+                        next.albums[i].tracks[j].state = .downloaded
+                    }
+                }
             }
         } catch {
             try? FileManager.default.removeItem(at: destination)
@@ -342,23 +355,37 @@ final class MusicLibraryStore {
     /// 整张移除：级联删除专辑曲目的资料库条目与音频文件（「已下载」列表随之同步）、
     /// 曲目随下载持久化的封面/歌词文件（T7），并移除专辑记录。与 install 一样，提交
     /// 成功后才删文件；条目已丢失的曲目直接跳过。
+    func removeSong(_ item: CatalogItem) throws {
+        try removeMedia(itemIDs: [item.id])
+    }
+
     func removeAlbum(id: String) throws {
         guard let record = albumRecord(id: id) else { throw MusicLibraryError.missingAlbum }
-        var removed: [MusicLibraryAudio.File] = []
-        // 媒体文件名由 item.id 唯一推导、条目又按 item.id 去重，删除条目后文件必无引用。
-        let removedMedia = record.tracks.flatMap { [artworkLocation(for: $0.item), lyricLocation(for: $0.item)] }
+        try removeMedia(itemIDs: Set(record.tracks.map(\.id)), albumID: id)
+        if let cover = record.coverFile {
+            try? FileManager.default.removeItem(at: covers.appendingPathComponent(cover))
+        }
+    }
+
+    private func removeMedia(itemIDs: Set<String>, albumID: String? = nil) throws {
+        let removed = index.entries.filter { itemIDs.contains($0.item.id) }
+        let removedMedia = removed.flatMap { [artworkLocation(for: $0.item), lyricLocation(for: $0.item)] }
         try commit { next in
-            for track in record.tracks {
-                if let i = next.entries.firstIndex(where: { $0.item.id == track.item.id }) {
-                    removed.append(next.entries[i].file)
-                    next.entries.remove(at: i)
+            next.entries.removeAll { itemIDs.contains($0.item.id) }
+            next.albums.removeAll { $0.id == albumID }
+            for i in next.albums.indices {
+                for j in next.albums[i].tracks.indices where itemIDs.contains(next.albums[i].tracks[j].id) {
+                    next.albums[i].tracks[j].state = .pending
                 }
             }
-            next.albums.removeAll { $0.id == id }
+            // 本地文件移除后没有在线回退；同步清理失效歌单引用。
+            for i in next.playlists.indices {
+                next.playlists[i].songs.removeAll { itemIDs.contains($0.id) && $0.key.hasPrefix("local:") }
+            }
         }
         let kept = Set(index.entries.map(\.file.id))
-        for file in removed where !kept.contains(file.id) {
-            try? FileManager.default.removeItem(at: media.appendingPathComponent(file.name))
+        for entry in removed where !kept.contains(entry.file.id) {
+            try? FileManager.default.removeItem(at: media.appendingPathComponent(entry.file.name))
         }
         for url in removedMedia.compactMap({ $0 }) {
             try? FileManager.default.removeItem(at: url)

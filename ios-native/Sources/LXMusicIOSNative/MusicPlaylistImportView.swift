@@ -46,6 +46,7 @@ struct MusicPlaylistImportView: View {
             Label("确认导入", systemImage: "square.and.arrow.down").frame(minHeight: 44, alignment: .leading)
         }
         .disabled(trimmed.isEmpty)
+        .accessibilityAction(named: "克隆到本地") { if !trimmed.isEmpty { model.startImport() } }
         .accessibilityHint("开始拉取歌单曲目，生成本地歌单副本")
     }
 

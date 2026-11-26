@@ -25,3 +25,7 @@ __pycache__/
 *.log
 *.results.json
 local/
+
+# Local signing/release operations and execution records.
+/asc-tools/
+/spec-interview/

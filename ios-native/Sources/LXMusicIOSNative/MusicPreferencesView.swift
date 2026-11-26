@@ -19,6 +19,7 @@ import SwiftUI
                     Text("随机").tag("random")
                     Text("播完停止").tag("none")
                 }
+                Toggle("自然过渡", isOn: $preferences.naturalTransition)
                 Button("清除播放链接缓存", role: .destructive) { confirmingClearURLCache = true }
             }
 
@@ -33,8 +34,6 @@ import SwiftUI
                 }
             } header: {
                 Text("音质")
-            } footer: {
-                Text("播放与\(DownloadCopyMap.pairs["下载音质"] ?? "添加音质")分别保存，在下次请求歌曲时生效。音源不支持所选音质时，优先选择较低音质；没有较低音质时，选择音源支持的最低音质。")
             }
 
             Section {
@@ -48,8 +47,6 @@ import SwiftUI
                     .disabled(preferences.searchHistory.isEmpty)
             } header: {
                 Text("搜索")
-            } footer: {
-                Text("关闭搜索历史后不再记录新搜索，已有记录会保留，直到手动清除。")
             }
 
             Section("歌曲列表") {
@@ -68,8 +65,6 @@ import SwiftUI
                 Toggle("检测分享口令", isOn: $preferences.shareClipboardDetection)
             } header: {
                 Text("分享")
-            } footer: {
-                Text("开启后，启动或回到前台时会读取剪贴板识别本应用生成的分享口令，命中后经确认才执行。")
             }
 
             Section("外观") {

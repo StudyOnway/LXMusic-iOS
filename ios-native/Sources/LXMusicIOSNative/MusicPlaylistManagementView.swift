@@ -65,7 +65,6 @@ struct MusicLocalPlaylistDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.sizeCategory) private var size
     @Environment(\.scenePhase) private var scenePhase
-    @State private var adding: CatalogItem?
     @State private var removing: CatalogItem?
     @State private var confirmDialog = false
     @State private var error: String?
@@ -116,12 +115,6 @@ struct MusicLocalPlaylistDetailView: View {
         }
         .onChange(of: scenePhase) { if $0 == .active { scanRevision += 1 } }
         .navigationTitle(playlistName)
-        .sheet(item: $adding, onDismiss: { focusedSong = returnFocus }) { item in
-            NavigationView {
-                AddSongToPlaylistScreen(store: store, item: item)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { adding = nil } } }
-            }.navigationViewStyle(.stack)
-        }
         .confirmationDialog(removing == nil ? "删除歌单《\(playlistName)》？" : "从歌单移除《\(removing?.title ?? "")》？",
                             isPresented: $confirmDialog, titleVisibility: .visible) {
             Button(removing == nil ? "删除歌单" : "移除歌曲", role: .destructive) { performRemoval() }
@@ -145,7 +138,7 @@ struct MusicLocalPlaylistDetailView: View {
         let detail = [item.subtitle, item.key.hasPrefix("local:") ? "本地文件" : item.site.title, missing ? "文件不可用" : ""]
             .filter { !$0.isEmpty }.joined(separator: "，")
         return HStack(alignment: .top, spacing: 4) {
-            Button { play(item, playable) } label: {
+            Button { if !missing { play(item, playable) } } label: {
                 HStack(spacing: 12) {
                     if !size.isAccessibilityCategory { MusicArtwork(item: item, cachedFile: files?.artwork, size: 44) }
                     VStack(alignment: .leading, spacing: 2) {
@@ -156,41 +149,20 @@ struct MusicLocalPlaylistDetailView: View {
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
             }
-            .disabled(missing)
+            .accessibilityHint(missing ? "文件不可用" : "播放歌曲")
             .buttonStyle(.plain)
             .accessibilityLabel(item.title)
             .accessibilityValue(detail)
-            .accessibilityHint("播放歌曲")
             .accessibilityFocused($focusedSong, equals: item.id)
-            .contextMenu { songActions(item, fromMenu: false) }
-            .accessibilityAction(named: "添加到歌单") { openAdding(item) }
+            .musicSongActions(item, library: store, play: { play(item, playable) },
+                              removeFromPlaylist: { requestRemoval(item) })
             .accessibilityAction(named: "从歌单移除") { requestRemoval(item) }
-            Menu { songActions(item, fromMenu: true) } label: {
-                Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多选项：\(item.title)")
-            .accessibilityFocused($focusedSong, equals: "menu:\(item.id)")
         }
         .accessibilityElement(children: .contain)
     }
 
-    @ViewBuilder private func songActions(_ item: CatalogItem, fromMenu: Bool) -> some View {
-        Button { openAdding(item, fromMenu: fromMenu) } label: {
-            Label("添加到歌单", systemImage: "text.badge.plus")
-        }
-        Button(role: .destructive) { requestRemoval(item, fromMenu: fromMenu) } label: {
-            Label("从歌单移除", systemImage: "minus.circle")
-        }
-    }
-
-    private func openAdding(_ item: CatalogItem, fromMenu: Bool = false) {
-        returnFocus = fromMenu ? "menu:\(item.id)" : item.id
-        adding = item
-    }
-
-    private func requestRemoval(_ item: CatalogItem, fromMenu: Bool = false) {
-        returnFocus = fromMenu ? "menu:\(item.id)" : item.id
+    private func requestRemoval(_ item: CatalogItem) {
+        returnFocus = item.id
         removing = item
         confirmDialog = true
     }

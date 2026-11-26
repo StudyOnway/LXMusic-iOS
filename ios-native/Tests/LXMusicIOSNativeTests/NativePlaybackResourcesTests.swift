@@ -8,6 +8,44 @@ private final class ObserverMarker: @unchecked Sendable {}
 
 final class NativePlaybackResourcesTests: XCTestCase {
     @MainActor
+    func testPreparedPlayerStaysSilentAndTransfersWithoutRepeatingMetadataLoad() async throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "mp3", subdirectory: "Fixtures"))
+        let prepared = expectation(description: "Next track metadata prepared")
+        let playing = expectation(description: "Prepared track starts when requested")
+        var reads = 0
+        let engine = NativePlaybackEngine(loadAudioMetadata: { _ in
+            reads += 1
+            prepared.fulfill()
+            return .init(codec: "MP3", sampleRate: 44_100)
+        })
+        defer { engine.onEvent = nil; engine.stop() }
+        let item = NativePlaybackEngine.QueueItem(id: "next", title: "Next", url: url)
+        engine.prepareNext(item)
+        await fulfillment(of: [prepared], timeout: 5)
+        XCTAssertEqual(engine.state, .stopped)
+        XCTAssertEqual(engine.position, 0)
+        XCTAssertTrue(engine.hasPrepared(id: item.id, url: url))
+        engine.onEvent = { state, _ in
+            if state == .playing { engine.onEvent = nil; playing.fulfill() }
+        }
+        engine.playQueue([item])
+        await fulfillment(of: [playing], timeout: 5)
+        XCTAssertFalse(engine.hasPrepared(id: item.id, url: url))
+        XCTAssertEqual(reads, 1)
+    }
+
+    @MainActor
+    func testStoppingDiscardsPreparedAudio() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "mp3", subdirectory: "Fixtures"))
+        let engine = NativePlaybackEngine()
+        engine.prepareNext(.init(id: "next", title: "Next", url: url))
+        XCTAssertTrue(engine.hasPrepared(id: "next", url: url))
+        engine.stop()
+        XCTAssertFalse(engine.hasPrepared(id: "next", url: url))
+        XCTAssertEqual(engine.state, .stopped)
+    }
+
+    @MainActor
     func testLateMetadataFillsInWithoutResumingPausedPlaybackOrChangingOutput() async throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "mp3", subdirectory: "Fixtures"))
         let engine = NativePlaybackEngine(loadAudioMetadata: { _ in

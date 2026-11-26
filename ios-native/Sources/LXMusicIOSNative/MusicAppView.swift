@@ -21,7 +21,7 @@ private final class MusicRemoteCommands {
 
 enum MusicPanel: Identifiable {
     case scripts, settings, add(CatalogItem), playbackRate, playlists, album(CatalogItem)
-    case fileImport(URL)
+    case fileImport(URL), shareFile(URL)
     /// 播放页（T12）：showLyrics=打开即呈现歌词覆盖层（结果行「歌词」动作入口）；
     /// 覆盖层开关状态仍由播放页持有（LyricsVisibilityBridge），此处只传打开意图。
     case player(showLyrics: Bool)
@@ -29,6 +29,7 @@ enum MusicPanel: Identifiable {
     case queue
     var id: String {
         switch self {
+        case .shareFile(let url): "share-file:\(url.lastPathComponent)"
         case .scripts: "scripts"
         case .fileImport(let url): "file-import:\(url.standardizedFileURL.absoluteString)"
         case .settings: "settings"
@@ -62,6 +63,9 @@ final class MusicSession: ObservableObject {
     /// 音源协商档（协议 type，非内容测量）；音轨和输出参数由 player.audioDiagnostics 提供。
     @Published private(set) var playingQuality: String?
     @Published private(set) var requestedQuality: String?
+    @Published private(set) var playingLocalURL: URL?
+    private let transition = MusicNaturalTransition()
+    private var preparationSubscriptions = Set<AnyCancellable>()
     @Published private(set) var queue: [CatalogItem] = []
     @Published private(set) var stopAfterCurrentSong = false
     private var playTask: Task<Void, Never>?
@@ -99,7 +103,10 @@ final class MusicSession: ObservableObject {
             coversDirectory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("LXMusicMedia", isDirectory: true)
                 .appendingPathComponent("Covers", isDirectory: true),
-            resolve: { [scripts] item, quality in try await scripts.musicURL(for: item, quality: quality) },
+            resolve: { [scripts] item, quality in
+                let resolved = try await scripts.musicURLInfo(for: item, quality: quality, allowRotation: false)
+                return (resolved.url, resolved.type)
+            },
             quality: { [preferences] in preferences.downloadQuality },
             // 下载持久化歌词的取词链（T7）：与 MusicSession.lyrics 的网络段一致（内置→脚本），
             // 此时不依赖播放状态；失败抛错由调用方静默跳过。
@@ -121,7 +128,7 @@ final class MusicSession: ObservableObject {
                 return
             }
             if let playing, let index = queue.firstIndex(where: { $0.id == playing.id }),
-               let next = playMode.nextIndex(from: index, count: queue.count, finished: true) {
+               let next = nextFinishedIndex(from: index) {
                 play(queue[next], in: queue)
             } else {
                 MusicPlaybackResume.clear()
@@ -158,10 +165,16 @@ final class MusicSession: ObservableObject {
         scripts.onActiveSourceRemoved = { [weak self] _, replacement in
             self?.handleActiveSourceRemoved(replacement)
         }
+        preferences.$naturalTransition.dropFirst().sink { [weak self] _ in self?.cancelPreparation() }.store(in: &preparationSubscriptions)
+        preferences.$playbackQuality.dropFirst().sink { [weak self] _ in self?.cancelPreparation() }.store(in: &preparationSubscriptions)
+        preferences.$autoSwitchSource.dropFirst().sink { [weak self] _ in self?.cancelPreparation() }.store(in: &preparationSubscriptions)
+        library.objectWillChange.sink { [weak self] _ in self?.cancelPreparation() }.store(in: &preparationSubscriptions)
+        scripts.objectWillChange.sink { [weak self] _ in self?.cancelPreparation() }.store(in: &preparationSubscriptions)
         restorePlaybackResume()
     }
 
     private func updateSystemPlayer(_ state: PlaybackState, _ position: Double, force: Bool = false) {
+        prepareNextIfNeeded(state: state, position: position)
         guard let item = playing else { return }
         let center = MPNowPlayingInfoCenter.default(), commands = MPRemoteCommandCenter.shared()
         let rate = state == .playing ? player.rate : 0.0
@@ -315,6 +328,7 @@ final class MusicSession: ObservableObject {
     /// 无效编辑（MusicQueueMutation 返回 nil）原样保留队列。
     private func applyQueueMutation(_ updated: [CatalogItem]?) {
         guard let updated else { return }
+        cancelPreparation()
         if pending != nil { pendingQueue = updated } else { queue = updated }
     }
 
@@ -337,6 +351,7 @@ final class MusicSession: ObservableObject {
     }
 
     private func setPlayMode(_ mode: MusicPlayMode) {
+        cancelPreparation()
         UserDefaults.standard.set(mode.rawValue, forKey: Self.playModeKey)
     }
 
@@ -354,6 +369,9 @@ final class MusicSession: ObservableObject {
     }
 
     private func play(_ item: CatalogItem, in items: [CatalogItem], allowSourceSwitch: Bool, startFrom: MusicScript? = nil) {
+        let prepared = preferences.naturalTransition && startFrom == nil && items == queue
+            ? transitionContext.flatMap { transition.take(context: $0, targetID: item.id) } : nil
+        if prepared == nil { cancelPreparation() }
         playTask?.cancel()
         playbackRequested = true
         playbackError = nil
@@ -363,49 +381,30 @@ final class MusicSession: ObservableObject {
         pendingQueue = items
         pending = item
         playTask = Task {
+            if let prepared {
+                let resource = await withTaskCancellationHandler { await prepared.value } onCancel: { prepared.cancel() }
+                guard !Task.isCancelled else { return }
+                if var resource {
+                    resource.usedCache = !resource.url.isFileURL
+                    use(resource, for: item, in: items)
+                    return
+                }
+                player.cancelPrepared()
+            }
             await resolveAndPlay(item, in: items, allowSourceSwitch: allowSourceSwitch, startFrom: startFrom)
         }
     }
 
     private func resolveAndPlay(_ item: CatalogItem, in items: [CatalogItem], allowSourceSwitch: Bool, startFrom: MusicScript? = nil) async {
         let quality = requestedQuality ?? preferences.playbackQuality
-        let sourceIDs = cacheSourceIDs
         do {
-            let url: URL
-            let usedCache: Bool
-            let audioType: String?
-            if let local = library.localURL(for: item) {
-                url = local; usedCache = false; audioType = nil
-            } else if startFrom == nil, let cached = urlCache.entry(for: item, quality: quality, sourceIDs: sourceIDs),
-                      MusicLinkValidator.classify(cached.url).isPlayable {
-                // BR-003/T2：旧版本可能落过病态/加密直链，读侧守卫把非 valid 条目当缓存未命中重取
-                //（重取成功即覆写该条目）。
-                url = cached.url; usedCache = true; audioType = cached.type
-                if let sourceID = cached.sourceID { scripts.markUsed(sourceID) }
-            } else {
-                let resolved = try await scripts.musicURLInfo(for: item, quality: quality, allowRotation: preferences.autoSwitchSource, startingFrom: startFrom)
-                try Task.checkCancellation() // 取消（含停用/删除联动重播）不得污染链接缓存
-                url = resolved.url
-                audioType = resolved.type
-                urlCache.store(url: url, item: item, quality: quality, type: resolved.type,
-                               sourceID: resolved.source.id, sourceIDs: sourceIDs)
-                usedCache = false
-                // 同源降档成功播报（FR-010/BR-001）：含源名与实际交付档（VoiceOver 既有链路）。
-                if let (from, to) = resolved.downgrade {
-                    SystemAccessibilityAnnouncer().announce(
-                        MusicFallbackNotice.downgrade(sourceName: resolved.source.name, from: from, to: to, action: "播放"))
-                }
-                // 启用池内自动轮换成功（落点非池首），或停用/删除使用中源后的接续切换，播报实际落地源（VoiceOver）。
-                if startFrom != nil || scripts.enabledScripts.first?.id != resolved.source.id {
-                    SystemAccessibilityAnnouncer().announce("已切换音源：\(resolved.source.name)")
-                }
-            }
+            let resource = try await resolveResource(item, quality: quality, startFrom: startFrom)
             try Task.checkCancellation()
             guard playbackRequested else { pending = nil; return }
-            landPlayback(item, in: items, url: url, usedCache: usedCache, audioType: audioType)
+            use(resource, for: item, in: items)
         } catch {
             guard !Task.isCancelled else { return }
-            guard allowSourceSwitch, preferences.autoSwitchSource else {
+            guard item.fields["sharedPlaybackURL"] == nil, allowSourceSwitch, preferences.autoSwitchSource else {
                 pending = nil
                 reportPlaybackError("无法播放「\(item.title)」：\(MusicFallbackNotice.attributed(error))")
                 return
@@ -414,13 +413,82 @@ final class MusicSession: ObservableObject {
         }
     }
 
+    private func resolveResource(_ item: CatalogItem, quality: String, startFrom: MusicScript? = nil) async throws -> MusicPlaybackResource {
+        if let local = library.localURL(for: item, quality: quality) {
+            return MusicPlaybackResource(url: local, quality: library.downloadedQuality(for: item))
+        }
+        if let shared = MusicStreamShare.playbackURL(for: item) { return MusicPlaybackResource(url: shared) }
+        if item.fields["sharedPlaybackURL"] != nil { throw MusicLibraryError.invalidURL }
+        let sourceIDs = cacheSourceIDs
+        if startFrom == nil, let cached = urlCache.entry(for: item, quality: quality, sourceIDs: sourceIDs),
+           MusicLinkValidator.classify(cached.url).isPlayable {
+            return MusicPlaybackResource(url: cached.url, quality: cached.type, sourceID: cached.sourceID, usedCache: true)
+        }
+        let resolved = try await scripts.musicURLInfo(for: item, quality: quality,
+            allowRotation: preferences.autoSwitchSource, startingFrom: startFrom, markAsUsed: false)
+        try Task.checkCancellation()
+        urlCache.store(url: resolved.url, item: item, quality: quality, type: resolved.type,
+                       sourceID: resolved.source.id, sourceIDs: sourceIDs)
+        var notices: [String] = []
+        if let (from, to) = resolved.downgrade {
+            notices.append(MusicFallbackNotice.downgrade(sourceName: resolved.source.name, from: from, to: to, action: "播放"))
+        }
+        if startFrom != nil || scripts.enabledScripts.first?.id != resolved.source.id {
+            notices.append("已切换音源：\(resolved.source.name)")
+        }
+        return MusicPlaybackResource(url: resolved.url, quality: resolved.type, sourceID: resolved.source.id, notices: notices)
+    }
+
+    private func use(_ resource: MusicPlaybackResource, for item: CatalogItem, in items: [CatalogItem]) {
+        if let id = resource.sourceID { scripts.markUsed(id) }
+        for notice in resource.notices { SystemAccessibilityAnnouncer().announce(notice) }
+        landPlayback(item, in: items, url: resource.url, usedCache: resource.usedCache, audioType: resource.quality)
+    }
+
+    private var transitionContext: MusicTransitionContext? {
+        guard let playing else { return nil }
+        return MusicTransitionContext(currentID: playing.id, queueIDs: queue.map(\.id), quality: preferences.playbackQuality,
+                                      sourceIDs: cacheSourceIDs, mode: playMode, rate: player.rate)
+    }
+
+    private func nextFinishedIndex(from index: Int) -> Int? {
+        if preferences.naturalTransition, let context = transitionContext, transition.context == context,
+           let target = transition.target, let next = queue.firstIndex(where: { $0.id == target.id }) { return next }
+        return playMode.nextIndex(from: index, count: queue.count, finished: true)
+    }
+
+    private func cancelPreparation() {
+        transition.cancel()
+        player.cancelPrepared()
+    }
+
+    private func prepareNextIfNeeded(state: PlaybackState, position: Double) {
+        guard preferences.naturalTransition, !stopAfterCurrentSong else { cancelPreparation(); return }
+        guard let context = transitionContext else { return }
+        if let existing = transition.context, existing != context { cancelPreparation() }
+        guard state == .playing, pending == nil, playbackRequested,
+              MusicTransitionContext.shouldPrepare(position: position, duration: player.duration, rate: player.rate),
+              transition.context == nil,
+              let index = queue.firstIndex(where: { $0.id == context.currentID }),
+              let next = playMode.nextIndex(from: index, count: queue.count, finished: true) else { return }
+        let target = queue[next]
+        transition.prepare(context: context, target: target, resolve: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await resolveResource(target, quality: context.quality)
+        }, ready: { [weak self] resource in
+            guard let self, preferences.naturalTransition, transitionContext == context else { return }
+            player.prepareNext(.init(id: target.id, title: target.title, url: resource.url))
+        })
+    }
+
     private func landPlayback(_ item: CatalogItem, in items: [CatalogItem], url: URL, usedCache: Bool, audioType: String?) {
         let resumes = resumePosition != nil && playing?.id == item.id
         pending = nil
         queue = items
         playing = item
-        playingUsedCache = usedCache
+        playingUsedCache = usedCache || player.hasPrepared(id: item.id, url: url)
         playingQuality = audioType
+        playingLocalURL = url.isFileURL ? url : nil
         // 恢复场景（引擎队列被重新填充）：首次拿到时长前由引擎消费 pendingSeek。
         if resumes, let resume = resumePosition { player.pendingSeek = resume }
         resumePosition = nil
@@ -437,7 +505,9 @@ final class MusicSession: ObservableObject {
             play(item, in: queue, allowSourceSwitch: true)
             return
         }
-        reportPlaybackError("无法播放「\(item.title)」：\(MusicPlaybackFailure.explain(message))")
+        let detail = item.fields["sharedPlaybackURL"] == nil
+            ? MusicPlaybackFailure.explain(message) : "分享链接可能已过期，请重新获取分享链接。"
+        reportPlaybackError("无法播放「\(item.title)」：\(detail)")
     }
 
     /// 停用/删除使用中源的播放联动（AC-007）：正在播放（含载入中）时，有接续源则清当前曲缓存直链
@@ -447,7 +517,7 @@ final class MusicSession: ObservableObject {
     private func handleActiveSourceRemoved(_ replacement: MusicScript?) {
         guard let item = pending ?? playing,
               pending != nil || player.state == .playing || player.state == .buffering,
-              library.localURL(for: item) == nil else { return }
+              library.localURL(for: item, quality: requestedQuality ?? preferences.playbackQuality) == nil, item.fields["sharedPlaybackURL"] == nil else { return }
         urlCache.clear(item: item)
         guard let replacement else {
             playbackRequested = false
@@ -500,7 +570,7 @@ final class MusicSession: ObservableObject {
     }
 
     func togglePlayback() {
-        if pending != nil { playbackRequested = false; playTask?.cancel(); pending = nil; return }
+        if pending != nil { cancelPreparation(); playbackRequested = false; playTask?.cancel(); pending = nil; return }
         switch player.state {
         case .playing, .buffering: pausePlayback()
         case .stopped, .failed: if let playing { play(playing, in: queue) }
@@ -509,6 +579,7 @@ final class MusicSession: ObservableObject {
     }
 
     func pausePlayback() {
+        cancelPreparation()
         playbackRequested = false
         playTask?.cancel()
         let settled = pending == nil
@@ -546,6 +617,7 @@ final class MusicSession: ObservableObject {
 
     /// 定时暂停「播完当前歌曲」：不再计时，当前曲结束时在 onFinish 里暂停。
     func setStopAfterCurrentSong() {
+        cancelPreparation()
         stopAfterCurrentSong = true
         sleepTask?.cancel()
         sleepUntil = nil
@@ -559,6 +631,7 @@ final class MusicSession: ObservableObject {
     }
 
     func clearMusicURL(for item: CatalogItem) {
+        cancelPreparation()
         urlCache.clear(item: item)
         SystemAccessibilityAnnouncer().announce("已清除播放链接缓存")
     }
@@ -570,12 +643,19 @@ final class MusicSession: ObservableObject {
             defer { downloads.remove(item.id) }
             do {
                 // 下载路径（固定池首不轮换）同样适用同源降档（FR-010）；降档成功随既有播报链提示实际交付档。
-                let resolved = try await scripts.musicURLInfo(for: item, quality: preferences.downloadQuality, allowRotation: false)
-                if let (from, to) = resolved.downgrade {
-                    UIAccessibility.post(notification: .announcement, argument:
-                        MusicFallbackNotice.downgrade(sourceName: resolved.source.name, from: from, to: to, action: "下载"))
+                let url: URL
+                let actualQuality: String?
+                if let shared = MusicStreamShare.playbackURL(for: item) { url = shared; actualQuality = nil }
+                else {
+                    let resolved = try await scripts.musicURLInfo(for: item, quality: preferences.downloadQuality, allowRotation: false)
+                    url = resolved.url
+                    actualQuality = resolved.type
+                    if let (from, to) = resolved.downgrade {
+                        UIAccessibility.post(notification: .announcement, argument:
+                            MusicFallbackNotice.downgrade(sourceName: resolved.source.name, from: from, to: to, action: "下载"))
+                    }
                 }
-                try await library.download(item, from: resolved.url)
+                try await library.download(item, from: url, quality: actualQuality)
                 UIAccessibility.post(notification: .announcement, argument: "已添加：\(item.title)")
                 // 封面/歌词随下载持久化（T7，与专辑链路共用）：尽力而为，失败静默不报错，
                 // 放在播报之后避免取词网络耗时延迟下载完成反馈。
@@ -702,6 +782,7 @@ struct MusicAppView: View {
             NavigationView {
                 Group {
                     switch panel {
+                    case .shareFile(let url): MusicAudioFileShare(url: url)
                     case .scripts: MusicScriptManagerView(store: session.scripts)
                     case .fileImport(let url): MusicFileImportScreen(url: url).id(url)
                     case .settings: MusicPreferencesView(preferences: session.preferences)
@@ -885,11 +966,11 @@ private struct TransportButton: View {
 
 /// 歌词状态由稳定的播放页持有，仅内容区与开关观察它。
 @MainActor private final class LyricsVisibilityBridge: ObservableObject {
-    @Published var isVisible = false
+    @Published var isVisible = true
 }
 
 /// 内容与控制是并列滚动容器；尺寸变化不切换两套视图树。
-private struct PlayerScreen: View {
+struct PlayerScreen: View {
     @ObservedObject var session: MusicSession
     let player: NativePlaybackEngine
     /// 打开即呈现歌词覆盖层（T12 结果行「歌词」动作）；覆盖层开合仍走歌词开关/桥。
@@ -898,6 +979,7 @@ private struct PlayerScreen: View {
     /// 使用 State 保留对象身份，不订阅其变化。
     @State private var lyricsBridge = LyricsVisibilityBridge()
     @State private var showingRate = false
+    @State private var sharingFile: URL?
     @AccessibilityFocusState private var optionsFocused: Bool
 
     var body: some View {
@@ -929,6 +1011,10 @@ private struct PlayerScreen: View {
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showingRate = false } } }
             }.navigationViewStyle(.stack)
         }
+        .sheet(isPresented: Binding(get: { sharingFile != nil }, set: { if !$0 { sharingFile = nil } }),
+               onDismiss: { optionsFocused = true }) {
+            if let sharingFile { MusicAudioFileShare(url: sharingFile) }
+        }
         .accessibilityAction(.magicTap) { session.togglePlayback() }
     }
 
@@ -940,7 +1026,11 @@ private struct PlayerScreen: View {
         Menu {
             Section {
                 Button {
-                    if let currentItem { session.shareSong(currentItem) }
+                    if let currentItem {
+                        if currentItem.key.hasPrefix("local:"), let url = session.library.localURL(for: currentItem) {
+                            sharingFile = url
+                        } else { session.shareSong(currentItem) }
+                    }
                 } label: { Label("分享歌曲", systemImage: "square.and.arrow.up") }
                 Button {
                     if let currentItem { session.download(currentItem) }
@@ -1045,10 +1135,10 @@ private struct PlaybackQualityBadgeView: View {
         let tier = PlaybackQualityBadge.label(
             isResolving: session.pending != nil,
             targetQuality: session.requestedQuality,
-            localFormat: session.library.localURL(for: item)?.pathExtension,
+            localFormat: session.playingLocalURL?.pathExtension,
             resolvedQuality: session.playingQuality
         ) ?? "音质详情"
-        if session.library.localURL(for: item) != nil { return tier.uppercased() }
+        if session.playingLocalURL != nil { return tier.uppercased() }
         if session.pending != nil { return "请求 · \(tier)" }
         guard session.playingQuality != nil else { return tier }
         let suffix = PlaybackQualityPresentation.isDowngraded(requested: session.requestedQuality, resolved: session.playingQuality)

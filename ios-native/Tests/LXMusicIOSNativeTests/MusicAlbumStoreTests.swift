@@ -77,7 +77,7 @@ final class MusicAlbumStoreTests: XCTestCase {
                             let call = "\(resolved) \(item.key)"
                             calls.record(call)
                             let suffix = calls.count(call) > 1 ? "-fixed" : ""
-                            return URL(string: "https://album.invalid/\(item.key)\(suffix)")!
+                            return (URL(string: "https://album.invalid/\(item.key)\(suffix)")!, resolved)
                         },
                         quality: { quality }, fetchCover: fetchCover, fetchLyrics: fetchLyrics)
     }
@@ -137,7 +137,7 @@ final class MusicAlbumStoreTests: XCTestCase {
         let directory = try sandbox()
         let library = downloads(in: directory)
         let albums = MusicAlbumStore(library: library, coversDirectory: directory.appendingPathComponent("Covers"),
-                                     resolve: { _, _ in URL(string: "https://album.invalid/denied")! },
+                                     resolve: { _, quality in (URL(string: "https://album.invalid/denied")!, quality) },
                                      quality: { "128k" })
 
         try await albums.addAlbumToLibrary(album, tracks: [song("t1")])
@@ -192,6 +192,37 @@ final class MusicAlbumStoreTests: XCTestCase {
 
     // MARK: 整张移除（FR-025：级联删文件与条目，同步「已下载」列表）
 
+    func testAlbumDownloadStoresDeliveredQualityInsteadOfRequestedQuality() async throws {
+        let directory = try sandbox()
+        let library = downloads(in: directory)
+        let albums = MusicAlbumStore(library: library, coversDirectory: directory.appendingPathComponent("Covers"),
+                                     resolve: { _, _ in (URL(string: "https://album.invalid/song")!, "128k") },
+                                     quality: { "master" })
+        let track = song("t1")
+        try await albums.addAlbumToLibrary(album, tracks: [track])
+        XCTAssertEqual(library.downloadedQuality(for: track), "128k")
+        XCTAssertNotNil(library.localURL(for: track, quality: "128k"))
+        XCTAssertNil(library.localURL(for: track, quality: "master"))
+    }
+
+    func testCannotRemoveAlbumWhileDownloadIsInFlight() async throws {
+        let directory = try sandbox()
+        let library = downloads(in: directory)
+        let albums = MusicAlbumStore(library: library, coversDirectory: directory.appendingPathComponent("Covers"),
+                                     resolve: { _, _ in
+                                         try await Task.sleep(nanoseconds: 60_000_000_000)
+                                         return (URL(string: "https://album.invalid/song")!, "320k")
+                                     }, quality: { "320k" })
+        let task = Task { try await albums.addAlbumToLibrary(album, tracks: [song("t1")]) }
+        while albums.downloadingAlbumID == nil { await Task.yield() }
+        XCTAssertThrowsError(try albums.removeAlbum(album.id))
+        XCTAssertNotNil(library.albumRecord(id: album.id))
+        task.cancel()
+        try await task.value
+        try albums.removeAlbum(album.id)
+        XCTAssertNil(library.albumRecord(id: album.id))
+    }
+
     func testRemoveAlbumCascadesTrackFilesEntriesDownloadedListAndCover() async throws {
         let directory = try sandbox()
         let library = downloads(in: directory)
@@ -229,7 +260,7 @@ final class MusicAlbumStoreTests: XCTestCase {
 
     // MARK: 单曲路径与专辑互不影响（FR-026/AC-017 隔离证明）
 
-    func testSingleDownloadPathNeverCreatesOrUpdatesAlbumRecords() async throws {
+    func testSingleDownloadNeverCreatesAlbumButReconcilesExistingTrackState() async throws {
         let directory = try sandbox()
         let library = downloads(in: directory)
         let calls = ResolveCalls()
@@ -248,16 +279,16 @@ final class MusicAlbumStoreTests: XCTestCase {
         try await library.download(song("s9"), from: URL(string: "https://album.invalid/s9")!)
         XCTAssertEqual(albums.albums.first, record)
 
-        // (c) 专辑内失败曲目被单曲路径下载后，专辑记录保持原状；
-        //     再次添加专辑时才与资料库对齐，且该曲目不再重新解析。
+        // (c) 专辑内单曲添加成功立即对齐状态，再次添加整张专辑不重复解析。
         let failing = song("denied")
         try await albums.addAlbumToLibrary(album, tracks: [track, failing])
         XCTAssertEqual(albums.albumTrackStates(album.id)?.map(\.state), [.downloaded, .failed])
         let before = try XCTUnwrap(albums.albums.first)
 
         try await library.download(failing, from: URL(string: "https://album.invalid/fixed")!)
-        XCTAssertEqual(albums.albums.first, before)
-        XCTAssertEqual(albums.albumTrackStates(album.id)?.map(\.state), [.downloaded, .failed])
+        XCTAssertEqual(albums.albums.first?.id, before.id)
+        XCTAssertEqual(albums.albums.first?.tracks.map(\.item), before.tracks.map(\.item))
+        XCTAssertEqual(albums.albumTrackStates(album.id)?.map(\.state), [.downloaded, .downloaded])
 
         try await albums.addAlbumToLibrary(album, tracks: [track, failing])
         XCTAssertEqual(albums.albumTrackStates(album.id)?.map(\.state), [.downloaded, .downloaded])
@@ -321,7 +352,7 @@ final class MusicAlbumStoreTests: XCTestCase {
         // 重启后仍可定位同一封面文件。
         let restored = MusicAlbumStore(library: MusicLibraryStore(directory: directory),
                                        coversDirectory: directory.appendingPathComponent("Covers"),
-                                       resolve: { _, _ in URL(string: "https://album.invalid/x")! },
+                                       resolve: { _, quality in (URL(string: "https://album.invalid/x")!, quality) },
                                        quality: { "128k" })
         XCTAssertEqual(restored.albumCoverLocation(artworkAlbum.id)?.lastPathComponent, cover.lastPathComponent)
     }
@@ -476,7 +507,7 @@ final class MusicAlbumStoreTests: XCTestCase {
              HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
         let albums = MusicAlbumStore(library: library, coversDirectory: directory.appendingPathComponent("Covers"),
-                                     resolve: { _, _ in URL(string: "https://album.invalid/song")! }, quality: { "320k" },
+                                     resolve: { _, quality in (URL(string: "https://album.invalid/song")!, quality) }, quality: { "320k" },
                                      fetchCover: { url in
                                          coverCalls.record(url.absoluteString)
                                          if url.lastPathComponent == "expired.jpg" { throw URLError(.fileDoesNotExist) }

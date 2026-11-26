@@ -301,7 +301,7 @@ import Combine
     /// 成功携带（用户请求档→回包协商档）降档信息。取消（停用/删除/用户停止）立即中断不降档不轮换。
     /// `startingFrom` 指定起试源（停用/删除最近播放源后的接续切换，AC-007）：按池序回绕轮换；
     /// 指定源不在池中则维持池序。
-    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
         if let loadError { throw MusicScriptError(loadError) }
         var pool = enabledScripts
         if let preferred, let index = pool.firstIndex(where: { $0.id == preferred.id }) {
@@ -325,7 +325,7 @@ import Combine
                             _ = try MusicScript.webURL(reply.value)
                             try MusicLinkValidator.gate(reply.value)
                         }
-                        markUsed(script.id)
+                        if markAsUsed { markUsed(script.id) }
                         let delivered = reply.type ?? tier
                         let downgrade = action == "musicUrl" && MusicQuality.downgrades(from: quality).contains(delivered)
                             ? (from: quality, to: delivered) : nil
@@ -368,8 +368,8 @@ import Combine
     /// + 同源降档信息（供降档成功提示，FR-010）。
     /// 启用池轮换受 `allowRotation`（preferences.autoSwitchSource 总控）；
     /// `startingFrom` 接续切换起试源（停用/删除最近播放源后的播放联动，AC-007）。
-    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
-        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred)
+    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred, markAsUsed: markAsUsed)
         return (try MusicScript.webURL(reply.value), reply.type, reply.source, reply.downgrade)
     }
 

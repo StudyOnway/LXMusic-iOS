@@ -479,6 +479,7 @@ struct CatalogDetailScreen: View {
                         Text(item.site.title + " · " + item.kind.title).foregroundStyle(.secondary)
                     }
                 }.accessibilityElement(children: .combine)
+                .modifier(MusicPlaylistCloneAction(item: item, catalog: session.catalog, store: session.library))
                 Text("歌曲").font(.headline).accessibilityAddTraits(.isHeader)
                 MusicPagedGrid(key: item.id) { page in
                     try await session.catalog.tracksPage(item, query: CatalogQuery(page: page))
@@ -493,9 +494,6 @@ struct MusicResultRow: View {
     @EnvironmentObject private var preferences: MusicPreferences
     @EnvironmentObject var session: MusicSession
     @Environment(\.sizeCategory) private var size
-    private enum Focus: Hashable { case song }
-    @AccessibilityFocusState private var focused: Focus?
-    @State private var returnFocus: Focus?
     let item: CatalogItem
     let siblings: [CatalogItem]
     var body: some View {
@@ -514,51 +512,13 @@ struct MusicResultRow: View {
                     .accessibilityLabel([item.title, item.subtitle, preferences.showAlbum ? item.album : "",
                                          preferences.showDuration ? item.fields["interval"] ?? "" : ""].filter { !$0.isEmpty }.joined(separator: "，"))
                     .accessibilityHint("播放歌曲")
-                    .accessibilityFocused($focused, equals: .song)
-                    .contextMenu { songActions }
-                    .accessibilityAction(named: Text(MusicSongRowAction.download.title)) { session.download(item) }
-                    .accessibilityAction(named: Text(MusicSongRowAction.lyrics.title)) { perform(.lyrics) }
-                    .accessibilityAction(named: Text(MusicSongRowAction.addToPlaylist.title)) { open(.add(item)) }
-                    .accessibilityAction(named: Text(MusicSongRowAction.shareSong.title)) { session.shareSong(item) }
+                    .musicSongActions(item, library: session.library) { session.play(item, in: siblings) }
             }
             .accessibilityElement(children: .contain)
-            .onChange(of: session.panel?.id) { panel in
-                if panel == nil, returnFocus != nil {
-                    returnFocus = nil
-                    focused = .song
-                }
-            }
-        } else { NavigationLink { CatalogDetailScreen(item: item) } label: { details } }
-    }
-    /// 动作集与朗读名走 MusicSongRowAction 单点定义（单站/聚合结果行共用，AC-023）。
-    @ViewBuilder private var songActions: some View {
-        ForEach(MusicSongRowAction.allCases, id: \.self) { action in
-            Button { perform(action) } label: {
-                Label(action.title, systemImage: action.systemImage)
-            }
+        } else {
+            NavigationLink { CatalogDetailScreen(item: item) } label: { details }
+                .modifier(MusicPlaylistCloneAction(item: item, catalog: session.catalog, store: session.library))
         }
-    }
-
-    private func perform(_ action: MusicSongRowAction) {
-        switch action {
-        case .download: session.download(item)
-        case .lyrics: openWithLyrics()
-        case .addToPlaylist: open(.add(item))
-        case .shareSong: session.shareSong(item)
-        }
-    }
-
-    /// 「歌词」（T12）：播放该歌曲（已在播/载入中则不重播）并打开播放页、直接呈现
-    /// 歌词覆盖层（MusicPanel.player(showLyrics:)）；关闭播放页后焦点回到触发行。
-    private func openWithLyrics() {
-        if session.pending?.id != item.id, session.playing?.id != item.id {
-            session.play(item, in: siblings)
-        }
-        open(.player(showLyrics: true))
-    }
-    private func open(_ panel: MusicPanel) {
-        returnFocus = .song
-        session.panel = panel
     }
     @ViewBuilder
     private var details: some View {

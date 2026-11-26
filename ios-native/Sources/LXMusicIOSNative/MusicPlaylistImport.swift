@@ -75,9 +75,10 @@ final class MusicPlaylistImportModel {
         return response.url ?? url
     }
 
-    func startImport() {
+    func startImport(_ playlist: CatalogItem? = nil) {
         guard !importing else { return }
-        task = Task { await run() }
+        phase = .importing
+        task = Task { await run(playlist) }
     }
 
     /// 取消导入：已完成的曲目整批丢弃（仓库只在成功结尾一次性落库），提示已取消。
@@ -86,12 +87,29 @@ final class MusicPlaylistImportModel {
     }
 
     /// 完整导入一次（视图层经 startImport 调用；测试直接 await 以便确定性断言）。
-    func run() async {
+    func run(_ playlist: CatalogItem? = nil) async {
         phase = .importing
         do {
             try Task.checkCancellation()
-            let (site, id) = try await resolveLink()
-            let (name, items) = try await fetchPlaylist(site: site, id: id)
+            let name: String
+            let items: [CatalogItem]
+            if let playlist {
+                guard playlist.kind == .playlist else { throw MusicPlaylistImportError.invalidLink }
+                if playlist.site == .tx || playlist.site == .wy {
+                    (name, items) = try await fetchPlaylist(site: playlist.site, id: playlist.key)
+                } else {
+                    name = playlist.title
+                    items = try await Self.collectTracks { page in
+                        try await self.withRetry { try await self.catalog.tracksPage(playlist, query: CatalogQuery(page: page)) }
+                    }
+                    importedCount = items.count
+                    failedCount = 0
+                }
+            } else {
+                let (site, id) = try await resolveLink()
+                (name, items) = try await fetchPlaylist(site: site, id: id)
+            }
+            try Task.checkCancellation()
             guard !items.isEmpty else {
                 phase = .failed(Self.emptyResultMessage)
                 return
@@ -107,6 +125,22 @@ final class MusicPlaylistImportModel {
             phase = .cancelled
         } catch {
             phase = .failed(failureMessage(error))
+        }
+    }
+
+    static func collectTracks(fetch: (Int) async throws -> CatalogPage) async throws -> [CatalogItem] {
+        var songs: [CatalogItem] = []
+        var seen = Set<String>()
+        var page = 1
+        while true {
+            try Task.checkCancellation()
+            let result = try await fetch(page)
+            let added = result.items.filter { $0.kind == .song && !$0.key.isEmpty && seen.insert($0.id).inserted }
+            songs.append(contentsOf: added)
+            if !result.hasMore { return songs }
+            // 重复页不能当作整张克隆成功，也不能无限翻页。
+            guard !added.isEmpty else { throw NativeCatalogError.unavailable }
+            page += 1
         }
     }
 

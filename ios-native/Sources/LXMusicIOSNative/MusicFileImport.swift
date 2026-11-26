@@ -62,7 +62,9 @@ struct MusicFileImportScreen: View {
                 case .script:
                     script = try await session.scripts.preview(document: url)
                 case .audio:
-                    message = try await session.library.importAudio(url).message
+                    let result = try await session.library.importAudio(url)
+                    session.play(result.item, in: [result.item])
+                    message = result.message
                 }
                 if let message { SystemAccessibilityAnnouncer().announce(message) }
             } catch {

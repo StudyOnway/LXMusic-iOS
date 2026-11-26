@@ -34,22 +34,6 @@ struct MusicLibraryScreen: View {
                     if importing { ProgressView("正在导入音频") }
                     else if !status.isEmpty { Text(status).foregroundColor(.secondary) }
                 }
-
-                Section {
-                    NavigationLink(destination: MusicPlaylistManagementView(store: store)) {
-                        AdaptiveActionStack(spacing: 8) {
-                            Label("歌单", systemImage: "music.note.list")
-                            if !size.isAccessibilityCategory { Spacer() }
-                            Text("\(store.playlists.count) 个").foregroundColor(.secondary)
-                        }
-                    }
-                    .accessibilityLabel("歌单")
-                    .accessibilityValue("\(store.playlists.count) 个歌单")
-                    .accessibilityHint("查看歌单列表")
-                }
-                MusicCreatePlaylistButton(store: store, item: nil) { name in
-                    SystemAccessibilityAnnouncer().announce("已创建歌单：\(name)")
-                }
             }
         }
         .navigationTitle("资料库")
@@ -61,7 +45,9 @@ struct MusicLibraryScreen: View {
                 Task {
                     defer { importing = false }
                     do {
-                        status = try await store.importAudio(url).message
+                        let result = try await store.importAudio(url)
+                        play(result.item, [result.item])
+                        status = result.message
                         SystemAccessibilityAnnouncer().announce(status)
                     } catch {
                         self.error = error.localizedDescription
@@ -117,9 +103,7 @@ private struct MusicLibrarySongs: View {
     @Environment(\.scenePhase) private var scenePhase
     let collection: MusicLibraryCollection
     let play: (CatalogItem, [CatalogItem]) -> Void
-    @State private var adding: CatalogItem?
     @AccessibilityFocusState private var focusedSong: String?
-    @State private var returnToSong: String?
     @State private var availableFiles: Set<String>?
     @State private var checkedAudioFiles: [String: URL]?
     @State private var scanRevision = 0
@@ -160,13 +144,6 @@ private struct MusicLibrarySongs: View {
         }
         .onChange(of: scenePhase) { if $0 == .active { scanRevision += 1 } }
         .navigationTitle(collection.title)
-        .sheet(item: $adding, onDismiss: { focusedSong = returnToSong }) { item in
-            NavigationView {
-                AddSongToPlaylistScreen(store: store, item: item)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { adding = nil } } }
-            }
-            .navigationViewStyle(.stack)
-        }
         .miniPlayerInset()
     }
 
@@ -203,30 +180,12 @@ private struct MusicLibrarySongs: View {
             }
         }
         .accessibilityFocused($focusedSong, equals: item.id)
-        .contextMenu { songActions(item, fromMenu: false) }
-        .accessibilityAction(named: "添加到歌单") { openAdding(item) }
-        return HStack(alignment: .top, spacing: 4) {
-            row
-            Menu { songActions(item, fromMenu: true) } label: {
-                Image(systemName: "ellipsis")
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多选项：\(item.title)")
-            .accessibilityFocused($focusedSong, equals: "menu:\(item.id)")
-        }
-        .accessibilityElement(children: .contain)
-    }
-
-    @ViewBuilder private func songActions(_ item: CatalogItem, fromMenu: Bool) -> some View {
-        Button { openAdding(item, fromMenu: fromMenu) } label: {
-            Label("添加到歌单", systemImage: "text.badge.plus")
-        }
-    }
-
-    private func openAdding(_ item: CatalogItem, fromMenu: Bool = false) {
-        returnToSong = fromMenu ? "menu:\(item.id)" : item.id
-        adding = item
+        .musicSongActions(item, library: store, play: {
+            play(item, songs.filter { !isMissing($0, availability: availability) })
+        }, didRemove: {
+            focusedSong = songs.first?.id
+        })
+        return row
     }
 
 }

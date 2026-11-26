@@ -11,6 +11,33 @@ import FoundationNetworking
 @MainActor
 final class MusicPlaylistImportTests: XCTestCase {
 
+    func testCloneCollectsEveryPageAndDeduplicatesInOrder() async throws {
+        let a = CatalogItem(site: .kw, kind: .song, key: "a", title: "A")
+        let b = CatalogItem(site: .kw, kind: .song, key: "b", title: "B")
+        var requested: [Int] = []
+        let songs = try await MusicPlaylistImportModel.collectTracks { page in
+            requested.append(page)
+            return CatalogPage(items: page == 1 ? [a] : [a, b], hasMore: page == 1)
+        }
+        XCTAssertEqual(songs, [a, b])
+        XCTAssertEqual(requested, [1, 2])
+    }
+
+    func testCloneDoesNotTreatRepeatingPagesOrFailuresAsComplete() async {
+        let song = CatalogItem(site: .kw, kind: .song, key: "a", title: "A")
+        do {
+            _ = try await MusicPlaylistImportModel.collectTracks { _ in CatalogPage(items: [song], hasMore: true) }
+            XCTFail("Repeated page must fail")
+        } catch { }
+        do {
+            _ = try await MusicPlaylistImportModel.collectTracks { page in
+                if page == 2 { throw URLError(.timedOut) }
+                return CatalogPage(items: [song], hasMore: true)
+            }
+            XCTFail("Partial clone must fail")
+        } catch { }
+    }
+
     // MARK: 链接样本表 fixture（AC-026/027）
 
     private func linkSamples() throws -> [String: Any] {

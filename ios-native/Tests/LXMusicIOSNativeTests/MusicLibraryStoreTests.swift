@@ -41,6 +41,85 @@ final class MusicLibraryStoreTests: XCTestCase {
         }
     }
 
+    func testLocalPlaybackRequiresSameSiteSongAndActualQualityAcrossReload() async throws {
+        let directory = try sandbox()
+        let store = downloads(in: directory)
+        try await store.download(song, from: remote.appendingPathComponent("valid"), quality: "320k")
+        let restored = MusicLibraryStore(directory: directory)
+        XCTAssertNotNil(restored.localURL(for: song, quality: "320k"))
+        XCTAssertNil(restored.localURL(for: song, quality: "flac"))
+        XCTAssertNil(restored.localURL(for: song, quality: "128k"))
+        XCTAssertEqual(restored.downloadedQuality(for: song), "320k")
+        let otherSite = CatalogItem(site: .wy, kind: .song, key: song.key, title: song.title)
+        XCTAssertNil(restored.localURL(for: otherSite, quality: "320k"))
+        let otherSong = CatalogItem(site: song.site, kind: .song, key: "other", title: song.title)
+        XCTAssertNil(restored.localURL(for: otherSong, quality: "320k"))
+    }
+
+    func testLegacyUnknownQualityDoesNotPretendToMatchAnyRequestedTier() async throws {
+        let directory = try sandbox()
+        let store = downloads(in: directory)
+        try await store.download(song, from: remote.appendingPathComponent("valid"))
+        let restored = MusicLibraryStore(directory: directory)
+        XCTAssertNotNil(restored.localURL(for: song))
+        XCTAssertNil(restored.downloadedQuality(for: song))
+        for quality in MusicQuality.values { XCTAssertNil(restored.localURL(for: song, quality: quality)) }
+    }
+
+    func testImportedAudioRemainsLocalForEveryQuality() async throws {
+        let directory = try sandbox()
+        let source = directory.appendingPathComponent("import.wav")
+        try libraryWave().write(to: source)
+        let store = MusicLibraryStore(directory: directory.appendingPathComponent("Library"))
+        let item = try await store.importAudio(source).item
+        for quality in MusicQuality.values { XCTAssertNotNil(store.localURL(for: item, quality: quality)) }
+    }
+
+    func testRemoveSongUpdatesAlbumsAndPreservesOnlinePlaylistReferences() async throws {
+        let directory = try sandbox()
+        let store = downloads(in: directory)
+        try await store.download(song, from: remote.appendingPathComponent("valid"))
+        let audio = try XCTUnwrap(store.localURL(for: song))
+        try store.upsertAlbum(MusicAlbumRecord(id: "album", site: .tx, key: "a", title: "Album", artist: "Singer",
+                                               tracks: [.init(item: song, state: .downloaded)]))
+        try store.createPlaylist(named: "Keep online song", adding: song)
+        store.persistLyrics(for: song, text: "[00:01]hello")
+        let lyric = try XCTUnwrap(store.lyricLocation(for: song))
+        try store.removeSong(song)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lyric.path))
+        XCTAssertTrue(store.downloaded.isEmpty)
+        XCTAssertEqual(store.albumRecord(id: "album")?.tracks.first?.state, .pending)
+        XCTAssertEqual(store.playlists.first?.songs, [song])
+        XCTAssertTrue(MusicLibraryStore(directory: directory).downloaded.isEmpty)
+        try await store.download(song, from: remote.appendingPathComponent("valid"))
+        XCTAssertEqual(store.albumRecord(id: "album")?.tracks.first?.state, .downloaded)
+    }
+
+    func testFailedRemovalPreservesAudioAndManifest() async throws {
+        let directory = try sandbox()
+        let store = downloads(in: directory)
+        try await store.download(song, from: remote.appendingPathComponent("valid"))
+        let audio = try XCTUnwrap(store.localURL(for: song))
+        let other = MusicLibraryStore(directory: directory)
+        try other.createPlaylist(named: "Concurrent change")
+        XCTAssertThrowsError(try store.removeSong(song))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertEqual(MusicLibraryStore(directory: directory).downloaded, [song])
+    }
+
+    func testRemovingImportedAudioCleansUnplayablePlaylistReference() async throws {
+        let directory = try sandbox()
+        let source = directory.appendingPathComponent("source.wav")
+        try libraryWave().write(to: source)
+        let store = MusicLibraryStore(directory: directory.appendingPathComponent("Library"))
+        let imported = try await store.importAudio(source).item
+        try store.createPlaylist(named: "Local", adding: imported)
+        try store.removeSong(imported)
+        XCTAssertTrue(store.imported.isEmpty)
+        XCTAssertTrue(store.playlists.first?.songs.isEmpty == true)
+    }
+
     func testBulkPlaylistCreationDeduplicatesAndPersistsAllSongsTogether() throws {
         let directory = try sandbox()
         let store = MusicLibraryStore(directory: directory)
