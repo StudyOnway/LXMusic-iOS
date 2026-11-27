@@ -18,6 +18,48 @@ final class MusicLibraryStoreTests: XCTestCase {
                                    subtitle: "Singer", album: "Album", fields: ["songmid": "other-key"])
     private let remote = URL(string: "https://library.invalid/audio/")!
 
+    func testDownloadActionRepairsMissingFilesAndOnlyOffersHigherQuality() async throws {
+        let directory = try sandbox()
+        let store = downloads(in: directory)
+        XCTAssertEqual(store.downloadTitle(for: song, quality: "320k"), "添加到资料库")
+        try await store.download(song, from: remote, quality: "320k")
+        XCTAssertNil(store.downloadTitle(for: song, quality: "128k"))
+        XCTAssertNil(store.downloadTitle(for: song, quality: "320k"))
+        XCTAssertEqual(store.downloadTitle(for: song, quality: "flac"), "升级音质")
+        try FileManager.default.removeItem(at: XCTUnwrap(store.localURL(for: song)))
+        XCTAssertEqual(store.downloadTitle(for: song, quality: "320k"), "重新添加")
+    }
+
+    func testFailedQualityReplacementPreservesOldFileAndQuality() async throws {
+        let directory = try sandbox()
+        let store = downloads(in: directory)
+        try await store.download(song, from: remote, quality: "320k")
+        let old = try XCTUnwrap(store.localURL(for: song))
+        do {
+            try await store.download(song, from: remote.appendingPathComponent("html"), quality: "flac")
+            XCTFail("Expected invalid audio")
+        } catch {}
+        XCTAssertEqual(store.localURL(for: song), old)
+        XCTAssertEqual(store.downloadedQuality(for: song), "320k")
+        XCTAssertEqual(try Data(contentsOf: old), libraryWave(1))
+    }
+
+    func testQualityReplacementKeepsCachedArtworkAndLyrics() async throws {
+        let directory = try sandbox()
+        let store = downloads(in: directory)
+        try await store.download(song, from: remote, quality: "128k")
+        store.persistArtwork(for: song, data: Data([1, 2, 3]), fileExtension: "jpg")
+        store.persistLyrics(for: song, text: "[00:01.00]fixture")
+        let artwork = try XCTUnwrap(store.artworkLocation(for: song))
+        let lyric = try XCTUnwrap(store.lyricLocation(for: song))
+        try await store.download(song, from: remote.appendingPathComponent("replacement"), quality: "320k")
+        let restored = MusicLibraryStore(directory: directory)
+        XCTAssertEqual(restored.artworkLocation(for: song), artwork)
+        XCTAssertEqual(restored.lyricLocation(for: song), lyric)
+        XCTAssertEqual(restored.downloadedQuality(for: song), "320k")
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(restored.localURL(for: song))), libraryWave(2))
+    }
+
     private func sandbox() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

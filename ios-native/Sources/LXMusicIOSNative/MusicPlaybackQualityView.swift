@@ -6,7 +6,6 @@ struct MusicPlaybackQualityView: View {
     let player: NativePlaybackEngine
     @Environment(\.dismiss) private var dismiss
     @State private var audio = PlaybackAudioDiagnostics()
-    @State private var rate = 1.0
 
     private var localFormat: String? {
         session.playingLocalURL?.pathExtension
@@ -38,7 +37,6 @@ struct MusicPlaybackQualityView: View {
                     detail("输出设备", audio.outputName ?? "未知")
                     detail("输出采样率", PlaybackQualityPresentation.sampleRate(audio.outputSampleRate))
                     detail("输出声道", audio.outputChannels.map(String.init) ?? "未知")
-                    detail("播放速度", "\(rate.formatted(.number.precision(.fractionLength(0...2))))×")
                 }
             }
         }
@@ -49,7 +47,6 @@ struct MusicPlaybackQualityView: View {
             }
         }
         .onReceive(player.$audioDiagnostics.removeDuplicates()) { audio = $0 }
-        .onReceive(player.$rate.removeDuplicates()) { rate = $0 }
     }
 
     private func detail(_ name: String, _ value: String) -> some View {

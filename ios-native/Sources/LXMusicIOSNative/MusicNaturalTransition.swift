@@ -5,7 +5,6 @@ struct MusicPlaybackResource: Sendable {
     var quality: String?
     var sourceID: UUID?
     var notices: [String] = []
-    var usedCache = false
 }
 
 struct MusicTransitionContext: Equatable {
@@ -14,11 +13,9 @@ struct MusicTransitionContext: Equatable {
     let quality: String
     let sourceIDs: [UUID]
     let mode: MusicPlayMode
-    let rate: Double
-
-    static func shouldPrepare(position: Double, duration: Double, rate: Double) -> Bool {
-        duration.isFinite && position.isFinite && rate.isFinite && rate > 0 && duration > 0 &&
-            position >= 0 && position < duration && (duration - position) / rate <= 30
+    static func shouldPrepare(position: Double, duration: Double) -> Bool {
+        duration.isFinite && position.isFinite && duration > 0 &&
+            position >= 0 && position < duration && duration - position <= 30
     }
 }
 
@@ -27,6 +24,7 @@ struct MusicTransitionContext: Equatable {
 final class MusicNaturalTransition {
     private(set) var context: MusicTransitionContext?
     private(set) var target: CatalogItem?
+    private(set) var resource: MusicPlaybackResource?
     private var task: Task<MusicPlaybackResource?, Never>?
     private var generation = UUID()
 
@@ -42,7 +40,10 @@ final class MusicNaturalTransition {
             do {
                 let resource = try await resolve()
                 try Task.checkCancellation()
-                if self?.generation == generation { ready(resource) }
+                if self?.generation == generation {
+                    self?.resource = resource
+                    ready(resource)
+                }
                 return resource
             } catch { return nil }
         }
@@ -54,6 +55,7 @@ final class MusicNaturalTransition {
         task = nil
         self.context = nil
         target = nil
+        resource = nil
         generation = UUID()
         return prepared
     }
@@ -63,6 +65,7 @@ final class MusicNaturalTransition {
         task = nil
         context = nil
         target = nil
+        resource = nil
         generation = UUID()
     }
 

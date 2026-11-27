@@ -6,21 +6,32 @@ import Foundation
 final class PlaybackObservations {
     var player: AVPlayer?
     var timeObserver: Any?
+    var boundaryObserver: Any?
     var statusObservation: NSKeyValueObservation?
     var itemObservation: NSKeyValueObservation?
     var endObserver: NSObjectProtocol?
     var failureObserver: NSObjectProtocol?
     var routeObserver: NSObjectProtocol?
+    var interruptionObserver: NSObjectProtocol?
+    var resetObserver: NSObjectProtocol?
     var metadataTask: Task<Void, Never>?
+    var silenceTask: Task<Void, Never>?
+    var silenceTimeoutTask: Task<Void, Never>?
     var preparationTimeoutTask: Task<Void, Never>?
 
     func remove() {
         metadataTask?.cancel()
         metadataTask = nil
+        silenceTask?.cancel()
+        silenceTask = nil
+        silenceTimeoutTask?.cancel()
+        silenceTimeoutTask = nil
         preparationTimeoutTask?.cancel()
         preparationTimeoutTask = nil
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        if let boundaryObserver { player?.removeTimeObserver(boundaryObserver) }
+        boundaryObserver = nil
         statusObservation?.invalidate()
         statusObservation = nil
         itemObservation?.invalidate()
@@ -31,6 +42,10 @@ final class PlaybackObservations {
         failureObserver = nil
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
         routeObserver = nil
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        interruptionObserver = nil
+        if let resetObserver { NotificationCenter.default.removeObserver(resetObserver) }
+        resetObserver = nil
         player = nil
     }
 
@@ -57,17 +72,24 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     @Published private(set) var state: PlaybackState = .stopped
     @Published private(set) var position: Double = 0
     @Published private(set) var duration: Double = 0
-    /// 倍速（0.5…3.0，对齐 PlaybackSnapshot.rate）；用户偏好，不随 stop 丢失。
-    @Published private(set) var rate: Double = 1.0
     @Published private(set) var audioDiagnostics = PlaybackAudioDiagnostics()
     /// 断点恢复起始位置：调用方在 playQueue 前设置，引擎首次拿到时长后自动补 seek。
     var pendingSeek: Double?
     var onFinish: (() -> Void)?
     var onFailure: ((String) -> Void)?
+    var onSystemPause: (() -> Void)?
+    var onInterruptionBegan: (() -> Void)?
+    var onInterruptionEnded: ((Bool) -> Void)?
+    var canTransition: ((String) -> Bool)?
+    var onTransition: ((String) -> Void)?
+    var needsReload: Bool { player == nil || player?.currentItem?.status == .failed }
     private var generation = UUID()
     private var wantsPlayback = false
     private var preparingAudio = false
     private var hasActivatedSession = false
+    private var interrupted = false
+    private var resumeAfterInterruption = false
+    private var seekingResume = false
 
     /// 状态/进度快照出口（主队列；UI 亦可直接订阅 @Published）。
     var onEvent: ((PlaybackState, Double) -> Void)?
@@ -75,51 +97,173 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     private var player: AVPlayer?
     private let observations = PlaybackObservations()
     private let preparation = PlaybackObservations()
+    private let sessionObservations = PlaybackObservations()
     private var preparedItem: QueueItem?
     private var preparedMetadata: PlaybackAudioDiagnostics?
+    private var preparedBounds: MusicSilenceBounds?
+    private var audioBounds: MusicSilenceBounds?
+    private var preparedReady = false
+    private var preparationStarted = false
+    private var preparedSilencePending = false
+    private var skipSilence = false
+    private var crossfadeDuration: Double = 0
+    private var silencePending = false
+    private var startingSeek = false
+    private var fadeTask: Task<Void, Never>?
+    private var fadeGeneration = UUID()
+    private var manualSeek = false
+    private var seekGeneration = UUID()
+    private var transitionTimes: [Double] = []
     private let loadAudioMetadata: @MainActor @Sendable (AVAsset) async -> PlaybackAudioDiagnostics
+    private let loadSilenceBounds: @Sendable (URL) async -> MusicSilenceBounds?
+    private let preroll: @MainActor (AVPlayer, @escaping @Sendable (Bool) -> Void) -> Void
 
-    init(loadAudioMetadata: (@MainActor @Sendable (AVAsset) async -> PlaybackAudioDiagnostics)? = nil) {
+    init(loadAudioMetadata: (@MainActor @Sendable (AVAsset) async -> PlaybackAudioDiagnostics)? = nil,
+         loadSilenceBounds: @escaping @Sendable (URL) async -> MusicSilenceBounds? = { await MusicSilenceAnalyzer.shared.bounds(for: $0) },
+         preroll: @escaping @MainActor (AVPlayer, @escaping @Sendable (Bool) -> Void) -> Void = { $0.preroll(atRate: 1, completionHandler: $1) }) {
         self.loadAudioMetadata = loadAudioMetadata ?? Self.readAudioMetadata
+        self.loadSilenceBounds = loadSilenceBounds
+        self.preroll = preroll
         super.init()
+        sessionObservations.interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if type == AVAudioSession.InterruptionType.began.rawValue {
+                    guard !interrupted else { return }
+                    interrupted = true
+                    resumeAfterInterruption = wantsPlayback
+                    player?.pause()
+                    cancelPrepared()
+                    state = .paused
+                    emit()
+                    onInterruptionBegan?()
+                } else if type == AVAudioSession.InterruptionType.ended.rawValue {
+                    guard interrupted else { return }
+                    interrupted = false
+                    let allowed = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+                    let resume = resumeAfterInterruption
+                    resumeAfterInterruption = false
+                    if let onInterruptionEnded { onInterruptionEnded(allowed) }
+                    else if allowed && resume { self.resume() }
+                    else { pause() }
+                }
+            }
+        }
+        sessionObservations.routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if fadeTask != nil { cancelPrepared() }
+                if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                    pause()
+                    cancelPrepared()
+                    onSystemPause?()
+                }
+                guard !preparingAudio, hasActivatedSession, !interrupted else { return }
+                configureOutput(requestSampleRate: reason != AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue)
+            }
+        }
+        sessionObservations.resetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let position = pendingSeek ?? self.position
+                stop()
+                interrupted = false
+                self.position = position
+                pendingSeek = position
+                state = .paused
+                emit()
+                // Media services reset requires a fresh user action before restarting audio.
+                onSystemPause?()
+            }
+        }
     }
 
     func hasPrepared(id: String, url: URL) -> Bool {
-        preparedItem?.id == id && preparedItem?.url == url && preparation.player != nil
+        preparedReady && preparedItem?.id == id && preparedItem?.url == url && preparation.player?.currentItem?.status == .readyToPlay
+    }
+
+    func configureTransitions(skipSilence: Bool, crossfadeDuration: Double) {
+        let duration = crossfadeDuration.isFinite ? min(8, max(0, crossfadeDuration)) : 0
+        guard self.skipSilence != skipSilence || self.crossfadeDuration != duration else { return }
+        let wasSkippingSilence = self.skipSilence
+        cancelPrepared()
+        self.skipSilence = skipSilence
+        self.crossfadeDuration = duration
+        if !skipSilence {
+            audioBounds = nil
+            silencePending = false
+            observations.silenceTask?.cancel()
+            if startingSeek {
+                startingSeek = false
+                manualSeek = true
+                player?.currentItem?.cancelPendingSeeks()
+                beginPlayback(generation: generation)
+            } else if preparingAudio, audioDiagnostics.codec != nil {
+                finishPreparing(generation: generation)
+            }
+        } else if !wasSkippingSilence, let currentIndex, queue.indices.contains(currentIndex) {
+            inspectSilence(queue[currentIndex].url, generation: generation)
+        }
     }
 
     func cancelPrepared() {
+        fadeGeneration = UUID()
+        fadeTask?.cancel()
+        fadeTask = nil
+        player?.volume = 1
         preparation.player?.cancelPendingPrerolls()
+        preparation.player?.currentItem?.cancelPendingSeeks()
         preparation.player?.pause()
         preparation.remove()
         preparedItem = nil
         preparedMetadata = nil
+        preparedBounds = nil
+        preparedReady = false
+        preparationStarted = false
+        preparedSilencePending = false
+        if let observer = observations.boundaryObserver { player?.removeTimeObserver(observer) }
+        observations.boundaryObserver = nil
+        transitionTimes = []
     }
 
     private func makePlayer(for item: QueueItem) -> AVPlayer {
         let playerItem = AVPlayerItem(url: item.url)
         playerItem.preferredForwardBufferDuration = item.url.isFileURL ? 0 : 10
         playerItem.preferredPeakBitRate = 0
-        playerItem.audioTimePitchAlgorithm = .spectral
         let player = AVPlayer(playerItem: playerItem)
         player.automaticallyWaitsToMinimizeStalling = true
         return player
     }
 
     func prepareNext(_ item: QueueItem) {
-        if hasPrepared(id: item.id, url: item.url) { return }
+        if preparedItem == item, preparation.player != nil { return }
         cancelPrepared()
         preparedItem = item
         let player = makePlayer(for: item)
         preparation.player = player
+        preparation.itemObservation = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor [weak self] in
+                guard let self, preparation.player === player else { return }
+                cancelPrepared()
+            }
+        }
         preparation.statusObservation = player.observe(\.status, options: [.initial, .new]) { [weak self] player, _ in
             Task { @MainActor [weak self] in
                 guard let self, preparation.player === player else { return }
                 if player.status == .failed { cancelPrepared(); return }
-                guard player.status == .readyToPlay, preparation.metadataTask == nil,
+                guard player.status == .readyToPlay, !preparationStarted,
                       let asset = player.currentItem?.asset else { return }
-                // preroll 要求 readyToPlay 且 rate 为零；它不会提前发声。
-                player.preroll(atRate: Float(rate), completionHandler: nil)
+                preparationStarted = true
                 preparation.metadataTask = Task { [weak self, loadAudioMetadata] in
                     let metadata = await loadAudioMetadata(asset)
                     guard !Task.isCancelled, let self, preparation.player === player else { return }
@@ -128,6 +272,56 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
                     guard !Task.isCancelled, preparation.player === player else { return }
                     preparedMetadata = enriched
                 }
+                let shouldInspect = skipSilence
+                preparedSilencePending = true
+                preparation.silenceTask = Task { [weak self, loadSilenceBounds] in
+                    let bounds = shouldInspect ? await loadSilenceBounds(item.url) : nil
+                    guard !Task.isCancelled else { return }
+                    self?.finishPreparedSilence(player, bounds: bounds)
+                }
+                // Optional analysis must leave time for preroll before the overall preparation deadline.
+                preparation.silenceTimeoutTask = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+                    self?.finishPreparedSilence(player, bounds: nil)
+                }
+            }
+        }
+        preparation.preparationTimeoutTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+            guard let self, preparation.player === player, !preparedReady else { return }
+            cancelPrepared()
+        }
+    }
+
+    private func finishPreparedSilence(_ player: AVPlayer, bounds: MusicSilenceBounds?) {
+        guard preparation.player === player, preparedSilencePending else { return }
+        preparedSilencePending = false
+        preparation.silenceTimeoutTask?.cancel()
+        preparation.silenceTimeoutTask = nil
+        preparation.silenceTask?.cancel()
+        preparation.silenceTask = nil
+        preparedBounds = bounds
+        if let bounds, bounds.start > 0 {
+            player.seek(to: CMTime(seconds: bounds.start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
+                Task { @MainActor [weak self] in
+                    guard let self, preparation.player === player else { return }
+                    if success { prerollPrepared(player) }
+                    else { cancelPrepared() }
+                }
+            }
+        } else { prerollPrepared(player) }
+    }
+
+    private func prerollPrepared(_ player: AVPlayer) {
+        guard preparation.player === player else { return }
+        preroll(player) { [weak self] success in
+            Task { @MainActor [weak self] in
+                guard let self, preparation.player === player else { return }
+                guard success, player.currentItem?.status == .readyToPlay else { cancelPrepared(); return }
+                preparedReady = true
+                preparation.preparationTimeoutTask?.cancel()
+                preparation.preparationTimeoutTask = nil
+                armTransitionBoundary()
             }
         }
     }
@@ -139,6 +333,10 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     }
 
     func play(at index: Int) {
+        play(at: index, continuingPrepared: false)
+    }
+
+    private func play(at index: Int, continuingPrepared: Bool) {
         guard queue.indices.contains(index) else { return }
         currentIndex = index
         let item = queue[index]
@@ -148,39 +346,72 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         let token = generation
         wantsPlayback = true
         preparingAudio = true
-        hasActivatedSession = false
+        if !continuingPrepared { hasActivatedSession = false }
+        let oldOutput = audioDiagnostics
         audioDiagnostics = PlaybackAudioDiagnostics()
-        let warmed = hasPrepared(id: item.id, url: item.url) ? preparation.player : nil
+        let warmed = preparedItem == item && preparation.player?.currentItem?.status != .failed ? preparation.player : nil
         let metadata = warmed == nil ? nil : preparedMetadata
+        let bounds = warmed == nil ? nil : preparedBounds
         // 移交同一个播放器，保留已缓冲的音频；只撤销预备阶段的观察者。
         if warmed != nil { preparation.player = nil }
         cancelPrepared()
         let player = warmed ?? makePlayer(for: item)
         player.cancelPendingPrerolls()
         self.player = player
+        player.volume = 1
         observations.player = player
+        seekingResume = false
+        startingSeek = false
+        manualSeek = pendingSeek != nil
+        audioBounds = bounds
+        silencePending = false
         state = .buffering
-        position = 0
-        duration = 0
+        position = player.currentTime().seconds.isFinite ? max(0, player.currentTime().seconds) : 0
+        duration = player.currentItem?.duration.seconds.isFinite == true ? max(0, player.currentItem!.duration.seconds) : 0
+        if continuingPrepared {
+            preparingAudio = false
+            audioDiagnostics = metadata ?? PlaybackAudioDiagnostics()
+            audioDiagnostics.outputSampleRate = oldOutput.outputSampleRate
+            audioDiagnostics.outputChannels = oldOutput.outputChannels
+            audioDiagnostics.outputName = oldOutput.outputName
+            player.play()
+        } else if skipSilence, bounds == nil {
+            inspectSilence(item.url, generation: token)
+        }
 
         observations.timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
-        ) { [weak self] time in
-            let seconds = time.seconds
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, generation == token, seconds.isFinite else { return }
+                guard let self, generation == token,
+                      let seconds = self.player?.currentTime().seconds, seconds.isFinite else { return }
                 position = max(0, seconds)
-                if let length = self.player?.currentItem?.duration.seconds, length.isFinite, length > 0, duration != length { duration = length }
+                if let length = self.player?.currentItem?.duration.seconds, length.isFinite, length > 0, duration != length {
+                    duration = length
+                    armTransitionBoundary()
+                }
                 // 断点恢复：手动 seek 有 duration>0 guard，此前会 no-op；首次拿到时长后补 seek。
                 // 防抖 0.5s：位置已接近目标（如目标 <0.5s）则免 seek，但仍消费掉避免残留到下一曲。
                 if let target = pendingSeek, duration > 0 {
-                    pendingSeek = nil
-                    if abs(position - target) > 0.5 {
-                        self.player?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+                    let target = target.isFinite ? max(0, min(duration, target)) : 0
+                    pendingSeek = target
+                    if seekingResume { position = target }
+                    else if abs(position - target) > 0.5 {
+                        seekingResume = true
+                        self.player?.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] finished in
+                            Task { @MainActor [weak self] in
+                                guard let self, generation == token, pendingSeek == target else { return }
+                                seekingResume = false
+                                if finished { pendingSeek = nil; position = target }
+                                emit()
+                            }
+                        }
                         position = target
-                    }
+                    } else { pendingSeek = nil }
                 }
+                updateTransition()
+                guard generation == token else { return }
                 emit()
             }
         }
@@ -216,23 +447,14 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
                 advanceOrStop()
             }
         }
-        observations.routeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            Task { @MainActor [weak self] in
-                guard let self, generation == token, state != .failed else { return }
-                if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { pause() }
-                guard !preparingAudio, hasActivatedSession else { return }
-                // A preference change can itself issue a route notification; do not negotiate recursively.
-                configureOutput(requestSampleRate: reason != AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue)
-            }
-        }
+        if continuingPrepared { onTransition?(item.id) }
         emit()
     }
 
     func pause() {
+        resumeAfterInterruption = false
         wantsPlayback = false
+        if fadeTask != nil { cancelPrepared() }
         player?.pause()
         state = .paused
         emit()
@@ -240,28 +462,36 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     func resume() {
         wantsPlayback = true
+        if interrupted { resumeAfterInterruption = true; return }
+        if needsReload, let currentIndex {
+            pendingSeek = pendingSeek ?? position
+            play(at: currentIndex)
+            return
+        }
         guard !preparingAudio else { return }
         configureOutput(requestSampleRate: true, activate: true)
         player?.play()
-        // iOS 15 的 play() 会把 rate 重置为 1.0，恢复播放后需补设倍速。
-        if rate != 1.0 { player?.rate = Float(rate) }
-    }
-
-    /// 设置倍速（clamp 0.5…3.0）。播放/缓冲态直接落写（缓冲态写入被 AVPlayer 尊重，
-    /// 等待结束按新倍速起播）；暂停/无播放器时仅存值，下次 play/resume 生效。
-    func setRate(_ newRate: Double) {
-        let clamped = PlaybackRatePolicy.clamped(newRate)
-        rate = clamped
-        if let player, PlaybackRatePolicy.writesToPlayer(avTimeControlStatusRaw: player.timeControlStatus.rawValue) {
-            player.rate = Float(clamped)
-        }
     }
 
     func seek(_ seconds: Double) {
         guard duration > 0, seconds.isFinite else { return }
+        cancelPrepared()
+        manualSeek = true
+        startingSeek = false
+        let token = generation
+        let seekToken = UUID()
+        seekGeneration = seekToken
+        player?.currentItem?.cancelPendingSeeks()
         pendingSeek = nil // 手动 seek 即明确意图，取消待恢复位置
+        seekingResume = true
         let target = max(0, min(duration, seconds))
-        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, generation == token, seekGeneration == seekToken else { return }
+                seekingResume = false
+                if preparingAudio { beginPlayback(generation: token) }
+            }
+        }
         position = target
     }
 
@@ -276,7 +506,8 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     }
 
     func stop(preservingPreparation: Bool = false) {
-        if !preservingPreparation { cancelPrepared() }
+        resumeAfterInterruption = false
+        if !preservingPreparation || fadeTask != nil { cancelPrepared() }
         generation = UUID()
         wantsPlayback = false
         preparingAudio = false
@@ -288,14 +519,120 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         position = 0
         duration = 0
         audioDiagnostics = PlaybackAudioDiagnostics()
-        pendingSeek = nil // 清除待恢复位置；rate 保留（用户偏好，不随 stop 丢失）
+        pendingSeek = nil
+        seekingResume = false
+        startingSeek = false
+        silencePending = false
+        audioBounds = nil
         emit()
     }
 
     // MARK: 内部
 
+    private func inspectSilence(_ url: URL, generation token: UUID) {
+        observations.silenceTask?.cancel()
+        silencePending = preparingAudio
+        observations.silenceTask = Task { [weak self, loadSilenceBounds] in
+            let bounds = await loadSilenceBounds(url)
+            guard !Task.isCancelled, let self, generation == token, skipSilence else { return }
+            audioBounds = bounds
+            silencePending = false
+            armTransitionBoundary()
+            if preparingAudio, audioDiagnostics.codec != nil { finishPreparing(generation: token) }
+        }
+    }
+
+    private func armTransitionBoundary() {
+        guard let player, let next = preparation.player, preparedReady,
+              let end = PlaybackTransitionPolicy.end(duration: duration, silenceEnd: skipSilence ? audioBounds?.end : nil) else { return }
+        let nextEnd = PlaybackTransitionPolicy.end(duration: next.currentItem?.duration.seconds ?? 0,
+                                                   silenceEnd: skipSilence ? preparedBounds?.end : nil) ?? 0
+        let contentLength = end - (skipSilence ? audioBounds?.start ?? 0 : 0)
+        let overlap = PlaybackTransitionPolicy.overlap(requested: crossfadeDuration, currentEnd: contentLength,
+                                                       nextStart: next.currentTime().seconds, nextEnd: nextEnd)
+        let times = overlap > 0 ? [end - overlap, end] : [end]
+        guard times != transitionTimes else { return }
+        if let observer = observations.boundaryObserver { player.removeTimeObserver(observer) }
+        transitionTimes = times
+        let token = generation
+        observations.boundaryObserver = player.addBoundaryTimeObserver(
+            forTimes: times.map { NSValue(time: CMTime(seconds: $0, preferredTimescale: 600)) }, queue: .main
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, generation == token, let time = self.player?.currentTime().seconds, time.isFinite else { return }
+                position = max(0, time)
+                updateTransition()
+            }
+        }
+    }
+
+    private func updateTransition() {
+        guard wantsPlayback, !interrupted, !preparingAudio, !seekingResume, pendingSeek == nil,
+              state == .playing, let player, player.timeControlStatus == .playing,
+              let item = preparedItem, hasPrepared(id: item.id, url: item.url),
+              canTransition?(item.id) == true, let next = preparation.player,
+              let end = PlaybackTransitionPolicy.end(duration: duration, silenceEnd: skipSilence ? audioBounds?.end : nil) else { return }
+        if position >= end {
+            // Never discard audible content just because the next URL exists.
+            if fadeTask == nil || next.timeControlStatus == .playing { promotePrepared() }
+            return
+        }
+        guard fadeTask == nil else { return }
+        let nextStart = next.currentTime().seconds
+        let nextDuration = next.currentItem?.duration.seconds ?? 0
+        let nextEnd = PlaybackTransitionPolicy.end(duration: nextDuration, silenceEnd: skipSilence ? preparedBounds?.end : nil) ?? 0
+        let contentLength = end - (skipSilence ? audioBounds?.start ?? 0 : 0)
+        let overlap = PlaybackTransitionPolicy.overlap(requested: crossfadeDuration, currentEnd: contentLength,
+                                                       nextStart: nextStart, nextEnd: nextEnd)
+        guard overlap > 0, end - position <= overlap else { return }
+        startFade(to: next, item: item, end: end, overlap: overlap)
+    }
+
+    private func startFade(to next: AVPlayer, item: QueueItem, end: Double, overlap: Double) {
+        let token = generation
+        let fadeToken = UUID()
+        fadeGeneration = fadeToken
+        let initialTime = next.currentTime().seconds
+        next.volume = 0
+        next.play()
+        fadeTask = Task { [weak self] in
+            var startedAt: Double?
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+                guard let self, generation == token, fadeGeneration == fadeToken else { return }
+                guard wantsPlayback, !interrupted, canTransition?(item.id) == true,
+                      preparation.player === next, next.currentItem?.status == .readyToPlay,
+                      let outgoing = player, outgoing.timeControlStatus == .playing else {
+                    cancelPrepared(); return
+                }
+                let nextTime = next.currentTime().seconds
+                guard next.timeControlStatus == .playing, nextTime.isFinite, nextTime > initialTime else {
+                    if startedAt != nil || ProcessInfo.processInfo.systemUptime >= deadline { cancelPrepared(); return }
+                    continue
+                }
+                let now = outgoing.currentTime().seconds
+                guard now.isFinite else { cancelPrepared(); return }
+                if startedAt == nil { startedAt = now }
+                let length = min(overlap, max(0.01, end - startedAt!))
+                let gains = PlaybackTransitionPolicy.gains(elapsed: now - startedAt!, duration: length)
+                outgoing.volume = gains.outgoing
+                next.volume = gains.incoming
+                if gains.incoming >= 1 { promotePrepared(); return }
+            }
+        }
+    }
+
+    private func promotePrepared() {
+        guard let item = preparedItem, hasPrepared(id: item.id, url: item.url),
+              wantsPlayback, !interrupted, canTransition?(item.id) == true else { return }
+        pendingSeek = nil
+        queue = [item]
+        play(at: 0, continuingPrepared: true)
+    }
+
     private func prepareAudio(generation token: UUID, initialMetadata: PlaybackAudioDiagnostics? = nil) {
-        guard preparingAudio, observations.metadataTask == nil, let item = player?.currentItem else { return }
+        guard observations.metadataTask == nil, let item = player?.currentItem else { return }
         let asset = item.asset
         if let initialMetadata { receiveAudioMetadata(initialMetadata, generation: token) }
         observations.metadataTask = Task { [weak self, loadAudioMetadata] in
@@ -314,7 +651,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         observations.preparationTimeoutTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 1_500_000_000) }
             catch { return }
-            self?.finishPreparing(generation: token)
+            self?.finishPreparing(generation: token, force: true)
         }
     }
 
@@ -333,15 +670,43 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         if preparingAudio { finishPreparing(generation: token) }
     }
 
-    private func finishPreparing(generation token: UUID) {
+    private func finishPreparing(generation token: UUID, force: Bool = false) {
+        guard generation == token, preparingAudio, !startingSeek, state != .failed,
+              force || !silencePending else { return }
+        if skipSilence, !manualSeek, pendingSeek == nil, let start = audioBounds?.start, start > position,
+           let player {
+            startingSeek = true
+            player.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
+                Task { @MainActor [weak self] in
+                    guard let self, generation == token, startingSeek else { return }
+                    startingSeek = false
+                    manualSeek = true
+                    if success { position = start }
+                    beginPlayback(generation: token)
+                }
+            }
+            observations.preparationTimeoutTask?.cancel()
+            observations.preparationTimeoutTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+                guard let self, generation == token, startingSeek else { return }
+                startingSeek = false
+                manualSeek = true
+                player.currentItem?.cancelPendingSeeks()
+                beginPlayback(generation: token)
+            }
+            return
+        }
+        beginPlayback(generation: token)
+    }
+
+    private func beginPlayback(generation token: UUID) {
         guard generation == token, preparingAudio, state != .failed else { return }
         preparingAudio = false
         observations.preparationTimeoutTask?.cancel()
         observations.preparationTimeoutTask = nil
-        if wantsPlayback {
+        if wantsPlayback && !interrupted {
             configureOutput(requestSampleRate: true, activate: true)
             player?.play()
-            if rate != 1 { player?.rate = Float(rate) }
         }
     }
 
@@ -418,6 +783,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     private func failPlayback(_ message: String, generation token: UUID) {
         guard generation == token, state != .failed else { return }
         wantsPlayback = false
+        cancelPrepared()
         preparingAudio = false
         observations.metadataTask?.cancel()
         observations.metadataTask = nil
@@ -431,13 +797,12 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     private func applyTimeControl(_ status: AVPlayer.TimeControlStatus) {
         guard state != .failed else { return }
+        if interrupted { state = .paused; emit(); return }
         switch status {
         case .playing:
             state = .playing
-            // 引擎是 rate 唯一所有者：进入播放态即校正（覆盖启动缓冲窗口内的选档、
-            // 以及 play() 等任何把 player.rate 拉回 1.0 的路径；幂等写、开销可忽略）。
-            if let player, player.rate != Float(rate) { player.rate = Float(rate) }
         case .waitingToPlayAtSpecifiedRate:
+            if fadeTask != nil { cancelPrepared() }
             state = wantsPlayback ? .buffering : .paused
         case .paused:
             state = wantsPlayback && (preparingAudio || position < 0.05) ? .buffering : .paused
@@ -448,6 +813,11 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     }
 
     private func advanceOrStop() {
+        if let item = preparedItem, hasPrepared(id: item.id, url: item.url), wantsPlayback,
+           canTransition?(item.id) == true {
+            promotePrepared()
+            return
+        }
         if let index = currentIndex, index + 1 < queue.count {
             play(at: index + 1)
         } else {

@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 struct MusicLibraryScreen: View {
     @ObservedObject var store: MusicLibraryStore
     @Environment(\.sizeCategory) private var size
+    @Environment(\.scenePhase) private var scenePhase
     // 专辑分区（T11）：MusicAlbumStore 挂在 session 上，经环境对象取用。
     @EnvironmentObject private var session: MusicSession
     let play: (CatalogItem, [CatalogItem]) -> Void
@@ -37,6 +38,11 @@ struct MusicLibraryScreen: View {
             }
         }
         .navigationTitle("资料库")
+        .task(id: scenePhase) {
+            guard scenePhase == .active, store.loadError == nil else { return }
+            do { try await store.reconcileAlbumFiles() }
+            catch is CancellationError {} catch { self.error = error.localizedDescription }
+        }
         .fileImporter(isPresented: $showPicker, allowedContentTypes: [.audio]) { result in
             switch result {
             case .success(let url):

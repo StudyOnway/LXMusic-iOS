@@ -7,19 +7,17 @@ final class MusicNaturalTransitionTests: XCTestCase {
     private let resource = MusicPlaybackResource(url: URL(string: "https://media.example/next.mp3")!, quality: "320k")
 
     private func context(quality: String = "320k", ids: [String] = ["current", "next"],
-                         sources: [UUID] = [], mode: MusicPlayMode = .list, rate: Double = 1) -> MusicTransitionContext {
-        MusicTransitionContext(currentID: "current", queueIDs: ids, quality: quality, sourceIDs: sources, mode: mode, rate: rate)
+                         sources: [UUID] = [], mode: MusicPlayMode = .list) -> MusicTransitionContext {
+        MusicTransitionContext(currentID: "current", queueIDs: ids, quality: quality, sourceIDs: sources, mode: mode)
     }
 
     func testPreparationWindowUsesWallClockTimeAndRejectsUnknownDuration() {
-        XCTAssertTrue(MusicTransitionContext.shouldPrepare(position: 70, duration: 100, rate: 1))
-        XCTAssertFalse(MusicTransitionContext.shouldPrepare(position: 69, duration: 100, rate: 1))
-        XCTAssertTrue(MusicTransitionContext.shouldPrepare(position: 40, duration: 100, rate: 2))
+        XCTAssertTrue(MusicTransitionContext.shouldPrepare(position: 70, duration: 100))
+        XCTAssertFalse(MusicTransitionContext.shouldPrepare(position: 69, duration: 100))
         for duration in [0, -1, Double.nan, .infinity] {
-            XCTAssertFalse(MusicTransitionContext.shouldPrepare(position: 0, duration: duration, rate: 1))
+            XCTAssertFalse(MusicTransitionContext.shouldPrepare(position: 0, duration: duration))
         }
-        XCTAssertFalse(MusicTransitionContext.shouldPrepare(position: 100, duration: 100, rate: 1))
-        XCTAssertFalse(MusicTransitionContext.shouldPrepare(position: 90, duration: 100, rate: 0))
+        XCTAssertFalse(MusicTransitionContext.shouldPrepare(position: 100, duration: 100))
     }
 
     func testRepeatedProgressKeepsOneRequestAndSameRandomTarget() async {
@@ -32,10 +30,12 @@ final class MusicNaturalTransitionTests: XCTestCase {
                             resolve: { calls += 1; return self.resource }, ready: { _ in XCTFail("Duplicate preparation") })
         await fulfillment(of: [ready], timeout: 1)
         XCTAssertEqual(preparation.target?.id, song.id)
+        XCTAssertEqual(preparation.resource?.url, resource.url)
         let task = preparation.take(context: key, targetID: song.id)
         let resolved = await task?.value
         XCTAssertEqual(resolved?.url, resource.url)
         XCTAssertEqual(calls, 1)
+        XCTAssertNil(preparation.resource)
         XCTAssertNil(preparation.take(context: key, targetID: song.id))
     }
 
@@ -70,11 +70,12 @@ final class MusicNaturalTransitionTests: XCTestCase {
         continuation?.resume(returning: resource)
         await fulfillment(of: [late], timeout: 0.05)
         XCTAssertNil(preparation.target)
+        XCTAssertNil(preparation.resource)
     }
 
-    func testChangedQueueQualitySourceModeOrRateCannotConsumeOldPreparation() {
+    func testChangedQueueQualitySourceOrModeCannotConsumeOldPreparation() {
         for changed in [context(quality: "flac"), context(ids: ["next", "current"]), context(sources: [UUID()]),
-                        context(mode: .none), context(rate: 2)] {
+                        context(mode: .none)] {
             let preparation = MusicNaturalTransition()
             preparation.prepare(context: context(), target: song, resolve: { self.resource }, ready: { _ in XCTFail("Stale request") })
             XCTAssertNil(preparation.take(context: changed, targetID: song.id))

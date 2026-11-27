@@ -53,7 +53,7 @@ enum LyricSource {
     static let lyricOffsetLimits: ClosedRange<Double> = -10.0...10.0
 
     /// 把手动校准值 clamp 到 ±10 秒（UI 每次步进 ±0.5s 后调用）；非有限值（NaN/∞）
-    /// 归 0（沿用 `MusicPreferences.normalizedPlaybackRate` 对 min/max 链的防御惯例）。
+    /// 归 0，避免非有限值进入时间计算。
     static func clampedLyricOffset(_ value: Double) -> Double {
         value.isFinite ? min(max(value, lyricOffsetLimits.lowerBound), lyricOffsetLimits.upperBound) : 0
     }

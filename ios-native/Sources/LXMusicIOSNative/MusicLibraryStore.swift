@@ -101,7 +101,7 @@ final class MusicLibraryStore {
 
     typealias Fetch = @Sendable (URL) async throws -> (URL, URLResponse)
     private let directory: URL
-    private let fetch: Fetch
+    private let fetch: Fetch?
     private let importMove: MusicAudioImport.Move
     private var importsInProgress = [URL: Task<MusicAudioImportResult, Error>]()
     private var lastRead: Data?
@@ -142,7 +142,7 @@ final class MusicLibraryStore {
         }
     }
 
-    init(directory: URL, fetch: @escaping Fetch = { try await URLSession.shared.download(for: MusicScriptHTTP.defaultRequest($0)) },
+    init(directory: URL, fetch: Fetch? = nil,
          importMove: @escaping MusicAudioImport.Move = MusicAudioImport.moveFile) {
         self.directory = directory
         self.fetch = fetch
@@ -177,14 +177,32 @@ final class MusicLibraryStore {
         index.entries.first { $0.item.id == item.id }?.quality
     }
 
-    func download(_ item: CatalogItem, from url: URL, quality: String? = nil) async throws {
+    func audioLocation(for item: CatalogItem) -> URL? {
+        index.entries.first { $0.item.id == item.id }.map { media.appendingPathComponent($0.file.name) }
+    }
+
+    func downloadTitle(for item: CatalogItem, quality: String, fileAvailable: Bool? = nil) -> String? {
+        guard item.kind == .song, !item.key.hasPrefix("local:") else { return nil }
+        guard contains(item) else { return "添加到资料库" }
+        guard fileAvailable ?? (localURL(for: item) != nil) else { return "重新添加" }
+        guard let stored = downloadedQuality(for: item),
+              let old = MusicQuality.values.firstIndex(of: stored),
+              let requested = MusicQuality.values.firstIndex(of: quality), requested > old else { return nil }
+        return "升级音质"
+    }
+
+    func download(_ item: CatalogItem, from url: URL, quality: String? = nil,
+                  progress: MusicDownloadManager.Progress? = nil) async throws {
         try requireWritable()
         guard item.kind == .song, !item.key.hasPrefix("local:") else { throw MusicLibraryError.notSong }
         guard ["https", "http"].contains(url.scheme?.lowercased()), url.host != nil else {
             throw MusicLibraryError.invalidURL
         }
         let fetched: (URL, URLResponse)
-        do { fetched = try await fetch(url) }
+        do {
+            if let fetch { fetched = try await fetch(url) }
+            else { fetched = try await MusicAudioDownload.fetch(url, progress: progress) }
+        }
         catch { throw MusicPlaybackFailure.stage("音频\(DownloadCopyMap.pairs["下载失败"] ?? "添加失败")", error) }
         let (temporary, response) = fetched
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -248,8 +266,11 @@ final class MusicLibraryStore {
     }
 
     private func install(_ entry: Entry) throws {
+        var entry = entry
         let destination = media.appendingPathComponent(entry.file.name)
         let old = index.entries.first { $0.item.id == entry.item.id }
+        entry.artworkFile = old?.artworkFile
+        entry.lyricFile = old?.lyricFile
         do {
             try Task.checkCancellation()
             try commit { next in
@@ -266,7 +287,7 @@ final class MusicLibraryStore {
             throw error
         }
         // The old audio must stay playable until its replacement's index is durable.
-        if let old, !index.entries.contains(where: { $0.file.id == old.file.id }) {
+        if let old, old.file.name != entry.file.name, !index.entries.contains(where: { $0.file.name == old.file.name }) {
             try? FileManager.default.removeItem(at: media.appendingPathComponent(old.file.name))
         }
     }
@@ -318,8 +339,7 @@ final class MusicLibraryStore {
 
     // MARK: 专辑记录
 
-    // 专辑只存在于清单的 albums 字段里，由 MusicAlbumStore 读写；单曲下载路径
-    // （download/import/install）从不触碰这些字段，两条路径互不影响。
+    // Album tracks and single downloads share the manifest and completion state.
 
     var albumRecords: [MusicAlbumRecord] { index.albums }
 
@@ -343,6 +363,37 @@ final class MusicLibraryStore {
                   let j = next.albums[i].tracks.firstIndex(where: { $0.item.id == itemID }) else { return }
             next.albums[i].tracks[j].state = state
         }
+    }
+
+    func setAlbumTrackStates(itemID: String, state: MusicAlbumTrackState) throws {
+        guard index.albums.contains(where: { $0.tracks.contains { $0.id == itemID && $0.state != state } }) else { return }
+        try commit { next in
+            for i in next.albums.indices {
+                for j in next.albums[i].tracks.indices where next.albums[i].tracks[j].id == itemID {
+                    next.albums[i].tracks[j].state = state
+                }
+            }
+        }
+    }
+
+    func reconcileAlbumFiles() async throws {
+        let revision = lastRead
+        let locations = fileLocations
+        let scan = Task.detached(priority: .utility) {
+            MusicLibraryFileLocations.availableAudio(in: locations)
+        }
+        let available = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        try Task.checkCancellation()
+        guard revision == lastRead else { return }
+        var albums = index.albums
+        for i in albums.indices {
+            for j in albums[i].tracks.indices {
+                if available.contains(albums[i].tracks[j].id) { albums[i].tracks[j].state = .downloaded }
+                else if albums[i].tracks[j].state == .downloaded { albums[i].tracks[j].state = .pending }
+            }
+        }
+        guard albums != index.albums else { return }
+        try commit { $0.albums = albums }
     }
 
     func setAlbumCover(albumID: String, file: String?) throws {

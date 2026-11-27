@@ -240,7 +240,6 @@ struct BuiltinLyrics: Sendable {
     // MARK: - 同步歌词解析（纯函数，Linux 可测）
 
     /// 一行歌词：`time` 为该行起始秒（LRC 时间标签），静态文本行（无时间戳）为 nil。
-    /// 嵌套在 BuiltinLyrics 内以避免与 ServiceModels 的桥接 LyricLine 重名。
     struct LyricLine: Equatable, Sendable {
         let time: Double?
         let text: String

@@ -34,6 +34,87 @@ private final class ResolveCalls: @unchecked Sendable {
 final class MusicAlbumStoreTests: XCTestCase {
     private let album = CatalogItem(site: .tx, kind: .album, key: "100", title: "Night", subtitle: "Singer")
 
+    func testMissingAudioIsReconciledAndReDownloaded() async throws {
+        let directory = try sandbox()
+        let library = downloads(in: directory)
+        let calls = ResolveCalls()
+        let albums = albumStore(directory: directory, library: library, calls: calls)
+        let item = song("t1")
+        try await albums.addAlbumToLibrary(album, tracks: [item])
+        try FileManager.default.removeItem(at: XCTUnwrap(library.localURL(for: item)))
+        try await library.reconcileAlbumFiles()
+        XCTAssertEqual(library.albumRecord(id: album.id)?.tracks.first?.state, .pending)
+        try await albums.addAlbumToLibrary(album, tracks: [item])
+        XCTAssertNotNil(library.localURL(for: item))
+        XCTAssertEqual(calls.all.count, 2)
+        // Re-adding must also detect deletion without a preceding UI reconciliation.
+        try FileManager.default.removeItem(at: XCTUnwrap(library.localURL(for: item)))
+        try await albums.addAlbumToLibrary(album, tracks: [item])
+        XCTAssertEqual(calls.all.count, 3)
+        XCTAssertEqual(library.albumRecord(id: album.id)?.tracks.first?.state, .downloaded)
+    }
+
+    func testDifferentAlbumsShareQueueAndKeepIndependentRemovalProtection() async throws {
+        let directory = try sandbox()
+        let library = downloads(in: directory)
+        let albums = MusicAlbumStore(library: library, coversDirectory: directory.appendingPathComponent("Covers"),
+                                    resolve: { item, quality in
+                                        try await Task.sleep(nanoseconds: 30_000_000)
+                                        return (URL(string: "https://album.invalid/\(item.key)")!, quality)
+                                    }, quality: { "320k" })
+        let other = CatalogItem(site: .tx, kind: .album, key: "200", title: "Other")
+        let a = Task { try await albums.addAlbumToLibrary(album, tracks: [song("a1"), song("a2")]) }
+        while !albums.isDownloading(album.id) { await Task.yield() }
+        let b = Task { try await albums.addAlbumToLibrary(other, tracks: [song("b1")]) }
+        while !albums.isDownloading(other.id) { await Task.yield() }
+        XCTAssertThrowsError(try albums.removeAlbum(album.id))
+        XCTAssertThrowsError(try albums.removeAlbum(other.id))
+        XCTAssertEqual(albums.downloads.jobs.count, 3)
+        try await a.value
+        try await b.value
+        XCTAssertEqual(library.downloaded.count, 3)
+        XCTAssertFalse(albums.isDownloading(album.id))
+        XCTAssertFalse(albums.isDownloading(other.id))
+    }
+
+    func testCancelledAlbumDoesNotDownloadRemainingTracks() async throws {
+        let directory = try sandbox()
+        let library = downloads(in: directory)
+        let calls = ResolveCalls()
+        let albums = MusicAlbumStore(library: library, coversDirectory: directory.appendingPathComponent("Covers"),
+                                    resolve: { item, quality in
+                                        calls.record(item.key)
+                                        try await Task.sleep(nanoseconds: 60_000_000_000)
+                                        return (URL(string: "https://album.invalid/\(item.key)")!, quality)
+                                    }, quality: { "320k" })
+        let task = Task { try await albums.addAlbumToLibrary(album, tracks: [song("a"), song("b")]) }
+        while calls.all.isEmpty { await Task.yield() }
+        task.cancel()
+        try await task.value
+        while albums.downloads.activeID != nil { await Task.yield() }
+        XCTAssertEqual(calls.all, ["a"])
+        XCTAssertTrue(library.downloaded.isEmpty)
+        XCTAssertFalse(albums.isDownloading(album.id))
+        XCTAssertEqual(albums.albumTrackStates(album.id)?.map(\.state), [.pending, .pending])
+        try albums.removeAlbum(album.id)
+    }
+
+    func testUpgradeDowngradeDoesNotReplaceBetterExistingFile() async throws {
+        let directory = try sandbox()
+        let library = downloads(in: directory)
+        let item = song("t1")
+        try await library.download(item, from: URL(string: "https://album.invalid/t1")!, quality: "320k")
+        let old = try XCTUnwrap(library.localURL(for: item))
+        let albums = MusicAlbumStore(library: library, coversDirectory: directory.appendingPathComponent("Covers"),
+                                    resolve: { _, _ in (URL(string: "https://album.invalid/lower")!, "128k") },
+                                    quality: { "flac" })
+        let id = albums.downloads.enqueue(item, quality: "flac")
+        do { try await albums.downloads.wait(for: id); XCTFail("Expected rejected downgrade") } catch {}
+        XCTAssertEqual(library.localURL(for: item), old)
+        XCTAssertEqual(library.downloadedQuality(for: item), "320k")
+        XCTAssertEqual(albums.downloads.jobs.first?.state, .failed)
+    }
+
     private func song(_ key: String, artwork: URL? = nil) -> CatalogItem {
         CatalogItem(site: .tx, kind: .song, key: key, title: "歌\(key)", subtitle: "Singer", album: "Night", artwork: artwork)
     }
@@ -214,7 +295,7 @@ final class MusicAlbumStoreTests: XCTestCase {
                                          return (URL(string: "https://album.invalid/song")!, "320k")
                                      }, quality: { "320k" })
         let task = Task { try await albums.addAlbumToLibrary(album, tracks: [song("t1")]) }
-        while albums.downloadingAlbumID == nil { await Task.yield() }
+        while !albums.isDownloading(album.id) { await Task.yield() }
         XCTAssertThrowsError(try albums.removeAlbum(album.id))
         XCTAssertNotNil(library.albumRecord(id: album.id))
         task.cancel()

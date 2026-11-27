@@ -2,61 +2,12 @@ import XCTest
 @testable import LXMusicIOSNative
 
 final class PlaybackPresentationTests: XCTestCase {
-    func testAccessibilitySummaryIncludesTrackAndState() {
-        let snapshot = PlaybackSnapshot(
-            track: TrackPresentation(title: "Snowfall", artist: "LX Music", album: "Winter"),
-            state: .playing,
-            position: 30,
-            duration: 120
-        )
-
-        XCTAssertEqual(snapshot.accessibilitySummary, "Snowfall，LX Music，专辑：Winter，播放中")
-        XCTAssertEqual(
-            snapshot.accessibilitySummary(language: .simplifiedChinese),
-            "Snowfall，LX Music，专辑：Winter，播放中")
-        XCTAssertEqual(
-            snapshot.accessibilitySummary(language: .traditionalChinese),
-            "Snowfall，LX Music，專輯：Winter，播放中")
-        XCTAssertEqual(
-            snapshot.accessibilitySummary(language: .english),
-            "Snowfall, LX Music, Album: Winter, Playing")
-        XCTAssertEqual(snapshot.progressValue, 0.25, accuracy: 0.001)
-    }
-
-    func testSnapshotClampsSeekAndVolumeInputs() {
-        let snapshot = PlaybackSnapshot(position: -4, duration: -1, volume: 2, rate: 8)
-
-        XCTAssertEqual(snapshot.position, 0)
-        XCTAssertEqual(snapshot.duration, 0)
-        XCTAssertEqual(snapshot.volume, 1)
-        XCTAssertEqual(snapshot.rate, 3)
-    }
-
-    // MARK: 倍速落写决策（T2 回归：setRate 必达引擎且任何播放状态生效）
-
-    /// AVPlayer.TimeControlStatus 原始值（NS_ENUM 固定序）：paused=0, waitingToPlayAtSpecifiedRate=1, playing=2。
-    func testRateWritesToPlayerWhilePlaying() {
-        XCTAssertTrue(PlaybackRatePolicy.writesToPlayer(avTimeControlStatusRaw: 2))
-    }
-
-    func testRateWritesToPlayerWhileBuffering() {
-        // 回归锚点：缓冲（等待播放）态写 rate 被 AVPlayer 尊重，等待结束即按新倍速播；
-        // 旧实现仅 .playing 落写，缓冲窗口内的选档被静默丢弃且无人补设。
-        XCTAssertTrue(PlaybackRatePolicy.writesToPlayer(avTimeControlStatusRaw: 1))
-    }
-
-    func testRateStoresOnlyWhilePaused() {
-        // 暂停态写非零 rate 会隐式恢复播放（违背暂停语义）：只存值，待 play/resume 补设。
-        XCTAssertFalse(PlaybackRatePolicy.writesToPlayer(avTimeControlStatusRaw: 0))
-    }
-
-    func testRateClampMatchesEngineContract() {
-        XCTAssertEqual(PlaybackRatePolicy.clamped(1.5), 1.5)
-        XCTAssertEqual(PlaybackRatePolicy.clamped(0.25), 0.5)
-        XCTAssertEqual(PlaybackRatePolicy.clamped(5), 3.0)
-        // 非有限输入回退 1.0（与 MusicPreferences.normalizedPlaybackRate 同语义）。
-        XCTAssertEqual(PlaybackRatePolicy.clamped(.nan), 1.0)
-        XCTAssertEqual(PlaybackRatePolicy.clamped(.infinity), 1.0)
+    func testNativePlaybackStatesKeepTheirAccessibilityLabels() {
+        XCTAssertEqual(PlaybackState.stopped.accessibilityState, "已停止")
+        XCTAssertEqual(PlaybackState.paused.accessibilityState, "已暂停")
+        XCTAssertEqual(PlaybackState.playing.accessibilityState, "播放中")
+        XCTAssertEqual(PlaybackState.buffering.accessibilityState, "正在缓冲")
+        XCTAssertEqual(PlaybackState.failed.accessibilityState, "播放失败")
     }
 
     // MARK: 品质徽标状态映射（T4：解析中=目标档位、本地=真实格式、解析完成=实际档位、失败/无曲目不显示）

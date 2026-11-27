@@ -182,7 +182,7 @@ private struct MusicQueueCurrentRow: View {
     @State private var playbackState: PlaybackState?
 
     private var status: String {
-        isLoading ? "正在载入" : PlaybackSnapshot(state: playbackState ?? player.state).accessibilityState
+        isLoading ? "正在载入" : (playbackState ?? player.state).accessibilityState
     }
 
     var body: some View {

@@ -11,7 +11,7 @@
 | 提取日期 | 2026-11-25 |
 | iOS 应用版本 | 1.0.0，构建号 7，以 `InfoPlist.plist` 为准 |
 
-新仓库只携带 `ios-native/` 的应用源码、资源、测试、SwiftPM/xtool 配置，以及测试实际依赖的 `tools/smoke-matrix/`。原生代码中用于类型契约与回归的桥接模型仍被保留。
+新仓库只携带 `ios-native/` 的应用源码、资源、测试、SwiftPM/xtool 配置，以及测试实际依赖的 `tools/smoke-matrix/`。未接入主应用的旧 React Native 桥接协议、占位界面及专属模型与测试已清理；当前原生页面使用的播放状态、无障碍组件，以及 JavaScriptCore 音源脚本兼容能力继续保留。
 
 Android 与 React Native 工程、已经排除在构建之外的旧 headless 验证代码、个人发布脚本、账号配置、构建产物和内部工作记录不进入本仓库。新仓库使用独立初始提交，来源与作者记录由此文件、NOTICE、第三方许可与源码声明保留。
 

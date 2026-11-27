@@ -44,10 +44,7 @@ private func systemCoverFetch(_ url: URL) async throws -> (data: Data, fileExten
     return (data, ext)
 }
 
-/// 专辑下载编排：把整张专辑按 preferences.downloadQuality 逐首下载进资料库
-/// （复用 MusicLibraryStore.download → MusicLibraryAudio.stage 现有管线），只维护
-/// 专辑记录与逐曲状态；单曲下载路径（MusicSession.download → store.download）从不
-/// 触碰专辑记录，两条路径互不影响。URL 解析、音质与封面抓取均为注入依赖，便于 mock。
+/// Single songs and albums share the download queue and the library's atomic replacement path.
 @available(iOS 15, *)
 @MainActor
 final class MusicAlbumStore {
@@ -70,11 +67,19 @@ final class MusicAlbumStore {
     #if canImport(Combine)
     @Published
     #endif
-    private(set) var downloadingAlbumID: String?
+    private var submittingAlbums = Set<String>()
+    private(set) lazy var downloads = MusicDownloadManager { [weak self] item, quality, progress in
+        guard let self else { throw CancellationError() }
+        try await performDownload(item: item, quality: quality, progress: progress)
+    }
     #if canImport(Combine)
-    @Published
+    private var downloadChanges: AnyCancellable?
     #endif
-    private(set) var downloadingTrackID: String?
+    var downloadingTrackID: String? { downloads.activeItemID }
+
+    func isDownloading(_ albumID: String) -> Bool {
+        submittingAlbums.contains(albumID) || downloads.isBusy(itemIDs: Set(library.albumRecord(id: albumID)?.tracks.map(\.id) ?? []))
+    }
 
     init(library: MusicLibraryStore,
          coversDirectory: URL,
@@ -90,6 +95,9 @@ final class MusicAlbumStore {
         self.fetchCover = fetchCover ?? systemCoverFetch
         self.fetchLyrics = fetchLyrics
         self.artworkResolver = artworkResolver
+        #if canImport(Combine)
+        downloadChanges = downloads.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        #endif
     }
 
     // MARK: UI 可调用的 API（T11 专辑页与资料库专辑分区使用）
@@ -116,14 +124,25 @@ final class MusicAlbumStore {
     func addAlbumToLibrary(_ album: CatalogItem, tracks: [CatalogItem]) async throws {
         guard album.kind == .album, !album.key.hasPrefix("local:") else { throw MusicLibraryError.notSong }
         let songTracks = try normalizedTracks(tracks)
-        guard downloadingAlbumID != album.id else { return }
+        try Task.checkCancellation()
+        guard !isDownloading(album.id) else { return }
         let record = try reconciledRecord(album, tracks: songTracks)
-        downloadingAlbumID = album.id
-        defer { downloadingAlbumID = nil; downloadingTrackID = nil }
-        await cacheCover(for: record)
-        // 续传幂等：只跳过已完成曲目；待下载与上次失败的曲目都重新下载。
-        for track in record.tracks where track.state != .downloaded {
-            await performDownload(albumID: record.id, item: track.item)
+        submittingAlbums.insert(album.id)
+        defer { submittingAlbums.remove(album.id) }
+        let selectedQuality = quality()
+        let ids = record.tracks.filter { $0.state != .downloaded }.map {
+            downloads.enqueue($0.item, quality: selectedQuality)
+        }
+        Task { [weak self] in await self?.cacheCover(for: record) }
+        await withTaskCancellationHandler {
+            for id in ids {
+                if Task.isCancelled { ids.forEach(downloads.cancel); return }
+                do { try await downloads.wait(for: id) }
+                catch { /* Per-track results remain visible in download management and the album. */ }
+            }
+            if Task.isCancelled { ids.forEach(downloads.cancel) }
+        } onCancel: { [downloads] in
+            Task { @MainActor in ids.forEach(downloads.cancel) }
         }
     }
 
@@ -132,16 +151,15 @@ final class MusicAlbumStore {
     func retryAlbumTrack(_ albumID: String, track item: CatalogItem) async throws {
         guard let record = library.albumRecord(id: albumID),
               record.tracks.contains(where: { $0.item.id == item.id }) else { throw MusicLibraryError.missingAlbum }
-        guard downloadingAlbumID != albumID else { return }
-        downloadingAlbumID = albumID
-        defer { downloadingAlbumID = nil; downloadingTrackID = nil }
-        if let error = await performDownload(albumID: albumID, item: item) { throw error }
+        guard !isDownloading(albumID) else { return }
+        let id = downloads.enqueue(item, quality: quality())
+        try await downloads.wait(for: id)
     }
 
     /// 整张移除：级联删除曲目音频与资料库条目（「已下载」列表随之同步）、删除专辑
     /// 记录与封面缓存。
     func removeAlbum(_ albumID: String) throws {
-        guard downloadingAlbumID != albumID else { throw MusicScriptError("专辑正在添加，请完成后再移除。") }
+        guard !isDownloading(albumID) else { throw MusicScriptError("专辑正在添加，请完成或取消下载后再移除。") }
         let cover = albumCoverLocation(albumID)
         try library.removeAlbum(id: albumID)
         if let cover { try? FileManager.default.removeItem(at: cover) }
@@ -174,27 +192,39 @@ final class MusicAlbumStore {
             title: album.title, artist: album.subtitle,
             artwork: album.artwork, coverFile: existing?.coverFile,
             tracks: tracks.map { MusicAlbumTrack(item: $0, state: states[$0.id] ?? .pending) })
-        for i in record.tracks.indices where library.localURL(for: record.tracks[i].item) != nil {
-            record.tracks[i].state = .downloaded
+        for i in record.tracks.indices {
+            if library.localURL(for: record.tracks[i].item) != nil { record.tracks[i].state = .downloaded }
+            else if record.tracks[i].state == .downloaded { record.tracks[i].state = .pending }
         }
         try library.upsertAlbum(record)
         return record
     }
 
-    /// 下载一首并落状态；任何失败都标记「失败」并原样返回错误（由调用方决定是否抛出）。
-    @discardableResult
-    private func performDownload(albumID: String, item: CatalogItem) async -> Error? {
-        downloadingTrackID = item.id
-        defer { if downloadingTrackID == item.id { downloadingTrackID = nil } }
+    private func performDownload(item: CatalogItem, quality: String, progress: @escaping MusicDownloadManager.Progress) async throws {
         do {
-            let resolved = try await resolve(item, quality())
-            try await library.download(item, from: resolved.url, quality: resolved.quality)
-            try library.setAlbumTrackState(albumID: albumID, itemID: item.id, state: .downloaded)
+            let resolved: (url: URL, quality: String?)
+            if let shared = MusicStreamShare.playbackURL(for: item) { resolved = (shared, nil) }
+            else if item.fields["sharedPlaybackURL"] != nil { throw MusicLibraryError.invalidURL }
+            else { resolved = try await resolve(item, quality) }
+            try Task.checkCancellation()
+            if library.localURL(for: item) != nil,
+               let old = library.downloadedQuality(for: item).flatMap({ MusicQuality.values.firstIndex(of: $0) }),
+               let requested = MusicQuality.values.firstIndex(of: quality) {
+                if requested <= old { return }
+                guard let delivered = resolved.quality.flatMap({ MusicQuality.values.firstIndex(of: $0) }), delivered > old else {
+                    throw MusicScriptError("音源未提供更高音质，已保留原文件。")
+                }
+            }
+            try await library.download(item, from: resolved.url, quality: resolved.quality, progress: progress)
+            SystemAccessibilityAnnouncer().announce("已添加：\(item.title)")
             await persistDownloadedMedia(item)
-            return nil
         } catch {
-            try? library.setAlbumTrackState(albumID: albumID, itemID: item.id, state: .failed)
-            return error
+            let cancelled = Task.isCancelled || error is CancellationError
+            let state: MusicAlbumTrackState = library.localURL(for: item) != nil ? .downloaded : cancelled ? .pending : .failed
+            try? library.setAlbumTrackStates(itemID: item.id, state: state)
+            if cancelled { throw CancellationError() }
+            SystemAccessibilityAnnouncer().announce("添加失败：\(item.title)，\(MusicFallbackNotice.attributed(error))")
+            throw error
         }
     }
 
@@ -204,7 +234,7 @@ final class MusicAlbumStore {
               albumCoverLocation(record.id) == nil else { return }
         do {
             let (data, ext) = try await fetchCover(artwork)
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty, library.albumRecord(id: record.id) != nil else { return }
             try FileManager.default.createDirectory(at: covers, withIntermediateDirectories: true)
             let name = "\(coverCacheName(record.id)).\(ext)"
             try data.write(to: covers.appendingPathComponent(name), options: .atomic)

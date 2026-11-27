@@ -1,5 +1,8 @@
 import Foundation
 import XCTest
+#if canImport(Combine)
+import Combine
+#endif
 @testable import LXMusicIOSNative
 
 @MainActor final class MusicPreferencesTests: XCTestCase {
@@ -17,6 +20,93 @@ import XCTest
         preferences.naturalTransition = false
         XCTAssertFalse(MusicPreferences(defaults: defaults).naturalTransition)
     }
+
+    func testTransitionOptionsAreIndependentAndPersistWithoutLegacySpeed() throws {
+        let defaults = try defaults()
+        defaults.set(2.5, forKey: "music.playbackRate")
+        let preferences = MusicPreferences(defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: "music.playbackRate"))
+        XCTAssertFalse(preferences.skipSilence)
+        XCTAssertFalse(preferences.crossfade)
+        XCTAssertEqual(preferences.crossfadeDuration, 1.5)
+        XCTAssertTrue(preferences.preparesNextTrack)
+        preferences.naturalTransition = false
+        preferences.skipSilence = true
+        XCTAssertFalse(preferences.preparesNextTrack)
+        preferences.crossfade = true
+        XCTAssertTrue(preferences.preparesNextTrack)
+        preferences.crossfadeDuration = 5
+        let restored = MusicPreferences(defaults: defaults)
+        XCTAssertFalse(restored.naturalTransition)
+        XCTAssertTrue(restored.skipSilence)
+        XCTAssertTrue(restored.crossfade)
+        XCTAssertEqual(restored.crossfadeDuration, 5)
+    }
+
+    func testFadeDurationRejectsInvalidStoredAndAssignedValues() throws {
+        let defaults = try defaults()
+        for (input, expected) in [(Double.nan, 1.5), (.infinity, 1.5), (-.infinity, 1.5),
+                                  (-1, 1), (20, 8), (1, 1), (8, 8), (2.6, 2.6)] {
+            defaults.set(input, forKey: "music.crossfadeDuration")
+            let preferences = MusicPreferences(defaults: defaults)
+            XCTAssertEqual(preferences.crossfadeDuration, expected)
+            preferences.crossfadeDuration = input
+            XCTAssertEqual(preferences.crossfadeDuration, expected)
+            XCTAssertEqual(defaults.double(forKey: "music.crossfadeDuration"), expected)
+        }
+    }
+
+    func testFadeDurationDefaultsToOneAndHalfSecondsAndPersistsFractions() throws {
+        let defaults = try defaults()
+        let preferences = MusicPreferences(defaults: defaults)
+        XCTAssertEqual(preferences.crossfadeDuration, 1.5)
+        preferences.crossfadeDuration = 2.5
+        XCTAssertEqual(preferences.crossfadeDuration, 2.5)
+        XCTAssertEqual(defaults.double(forKey: "music.crossfadeDuration"), 2.5)
+        XCTAssertEqual(MusicPreferences(defaults: defaults).crossfadeDuration, 2.5)
+        defaults.set("invalid", forKey: "music.crossfadeDuration")
+        XCTAssertEqual(MusicPreferences(defaults: defaults).crossfadeDuration, 1.5)
+    }
+
+    func testFadeDurationPreservesExistingCustomValues() throws {
+        let defaults = try defaults()
+        for saved in [1.0, 1.5, 3, 3.75, 8] {
+            defaults.set(saved, forKey: "music.crossfadeDuration")
+            XCTAssertEqual(MusicPreferences(defaults: defaults).crossfadeDuration, saved)
+            XCTAssertEqual(defaults.double(forKey: "music.crossfadeDuration"), saved)
+        }
+    }
+
+    #if canImport(Combine)
+    func testFadeDurationPublishesEachSliderWriteOnceThroughPlaybackSubscription() throws {
+        let defaults = try defaults()
+        let preferences = MusicPreferences(defaults: defaults)
+        var received: [Double] = []
+        let subscription = preferences.$naturalTransition
+            .combineLatest(preferences.$skipSilence, preferences.$crossfade, preferences.$crossfadeDuration)
+            .dropFirst()
+            .sink { _, _, _, duration in received.append(duration) }
+        defer { subscription.cancel() }
+        let values = [1.0, 1.5, 2.5, 8, 8, 2.6]
+        for value in values { preferences.crossfadeDuration = value }
+        XCTAssertEqual(received, values)
+        XCTAssertEqual(defaults.double(forKey: "music.crossfadeDuration"), 2.6)
+    }
+
+    func testFadeDurationNormalizationPublishesOnlyBoundedCorrections() throws {
+        let preferences = MusicPreferences(defaults: try defaults())
+        var received: [Double] = []
+        let subscription = preferences.$crossfadeDuration.dropFirst().sink { received.append($0) }
+        defer { subscription.cancel() }
+        for (input, expected) in [(Double.nan, 1.5), (.infinity, 1.5), (-1, 1), (20, 8)] {
+            received.removeAll()
+            preferences.crossfadeDuration = input
+            XCTAssertTrue((1...2).contains(received.count))
+            XCTAssertEqual(received.last, expected)
+            XCTAssertEqual(preferences.crossfadeDuration, expected)
+        }
+    }
+    #endif
 
     func testDefaultsPreserveNativeHotSearchAndExistingKeys() async throws {
         let defaults = try defaults()
@@ -178,39 +268,26 @@ import XCTest
         XCTAssertTrue(preferences.recordSearchHistory)
         XCTAssertTrue(preferences.autoSwitchSource)
         XCTAssertEqual(preferences.downloadFileNameTemplate, "歌名 - 歌手")
-        XCTAssertEqual(preferences.playbackRate, 1.0)
         preferences.recordSearchHistory = false
         preferences.autoSwitchSource = false
         preferences.downloadFileNameTemplate = "  歌手 - 歌名  "
         XCTAssertEqual(preferences.downloadFileNameTemplate, "歌手 - 歌名")
         preferences.downloadFileNameTemplate = " \t "
         XCTAssertEqual(preferences.downloadFileNameTemplate, "歌名 - 歌手")
-        preferences.playbackRate = 4
-        XCTAssertEqual(preferences.playbackRate, 3.0)
-        preferences.playbackRate = 0.1
-        XCTAssertEqual(preferences.playbackRate, 0.5)
         let restored = MusicPreferences(defaults: defaults)
         XCTAssertFalse(restored.recordSearchHistory)
         XCTAssertFalse(restored.autoSwitchSource)
         XCTAssertEqual(restored.downloadFileNameTemplate, "歌名 - 歌手")
-        XCTAssertEqual(restored.playbackRate, 0.5)
         XCTAssertEqual(defaults.string(forKey: "music.downloadFileNameTemplate"), "歌名 - 歌手")
-        XCTAssertEqual(defaults.double(forKey: "music.playbackRate"), 0.5)
     }
 
     func testStoredNewKeyValuesAreSanitizedOnRead() async throws {
         let defaults = try defaults()
         defaults.set("bad", forKey: "music.recordSearchHistory")
-        defaults.set(2.0, forKey: "music.playbackRate")
         defaults.set("  ", forKey: "music.downloadFileNameTemplate")
         let preferences = MusicPreferences(defaults: defaults)
         XCTAssertTrue(preferences.recordSearchHistory)
-        XCTAssertEqual(preferences.playbackRate, 2.0)
         XCTAssertEqual(preferences.downloadFileNameTemplate, "歌名 - 歌手")
-        defaults.set(9.9, forKey: "music.playbackRate")
-        XCTAssertEqual(MusicPreferences(defaults: defaults).playbackRate, 3.0)
-        defaults.set(Double.nan, forKey: "music.playbackRate")
-        XCTAssertEqual(MusicPreferences(defaults: defaults).playbackRate, 1.0)
         XCTAssertEqual(MusicPreferences.downloadFileNameTemplate(in: defaults), "歌名 - 歌手")
         defaults.set(" 歌手 - 歌名 ", forKey: "music.downloadFileNameTemplate")
         XCTAssertEqual(MusicPreferences.downloadFileNameTemplate(in: defaults), "歌手 - 歌名")
@@ -283,14 +360,6 @@ import XCTest
         XCTAssertEqual(MusicQuality.displayName("atmos_plus"), "全景声+")
         XCTAssertEqual(MusicQuality.displayName("master"), "母带")
         XCTAssertEqual(MusicQuality.displayName("unknown"), "unknown")
-    }
-
-    /// T10 无障碍收口：旧无障碍兼容设置面板（AccessibleSettingsView）音质档列表的
-    /// 每一档都有统一中文名（displayName 单点），不向 VoiceOver 裸露内部档位值。
-    func testLegacyPanelTierOptionsAllHaveUnifiedDisplayNames() {
-        XCTAssertEqual(MusicQuality.legacyPanelTiers, ["128k", "320k", "flac", "flac24bit"])
-        XCTAssertEqual(MusicQuality.legacyPanelTiers.map(MusicQuality.displayName),
-                       ["标准", "极高", "无损", "高解析度无损"])
     }
 
     // MARK: 扩展音质全链（T5：FR-016/FR-018/BR-002/BR-004，AC-016/AC-018）

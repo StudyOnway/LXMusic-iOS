@@ -58,4 +58,48 @@ final class MusicPlaybackResumeTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: MusicPlaybackResume.storageKey))
         XCTAssertNil(MusicPlaybackResume.load(defaults: defaults))
     }
+
+    func testProgressUpdatesLeaveQueueBytesUnchangedAndRestoreNewIndex() throws {
+        let defaults = try makeDefaults()
+        let revision = try XCTUnwrap(MusicPlaybackResume.save(sampleArchive(), defaults: defaults))
+        let queueData = defaults.data(forKey: MusicPlaybackResume.storageKey)
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        for position in stride(from: 5.0, through: 60, by: 5) {
+            MusicPlaybackResume.saveProgress(revision: revision, index: 0, position: position, savedAt: date, defaults: defaults)
+            XCTAssertEqual(defaults.data(forKey: MusicPlaybackResume.storageKey), queueData)
+        }
+        let restored = try XCTUnwrap(MusicPlaybackResume.load(defaults: defaults))
+        XCTAssertEqual(restored.items, sampleArchive().items)
+        XCTAssertEqual(restored.index, 0)
+        XCTAssertEqual(restored.position, 60)
+        XCTAssertEqual(restored.savedAt, date)
+    }
+
+    func testOldArchiveLoadsAndMismatchedOrInvalidProgressCannotReplaceIt() throws {
+        let defaults = try makeDefaults()
+        let archive = sampleArchive()
+        defaults.set(try JSONEncoder().encode(archive), forKey: MusicPlaybackResume.storageKey)
+        XCTAssertEqual(MusicPlaybackResume.load(defaults: defaults), archive)
+        let oldRevision = try XCTUnwrap(MusicPlaybackResume.save(archive, defaults: defaults))
+        let newRevision = try XCTUnwrap(MusicPlaybackResume.save(archive, defaults: defaults))
+        MusicPlaybackResume.saveProgress(revision: oldRevision, index: 0, position: 12, defaults: defaults)
+        XCTAssertEqual(MusicPlaybackResume.load(defaults: defaults), archive)
+        MusicPlaybackResume.saveProgress(revision: newRevision, index: 99, position: 12, defaults: defaults)
+        XCTAssertEqual(MusicPlaybackResume.load(defaults: defaults), archive)
+        defaults.set(Data("corrupt".utf8), forKey: MusicPlaybackResume.progressKey)
+        XCTAssertEqual(MusicPlaybackResume.load(defaults: defaults), archive)
+    }
+
+    func testInvalidUpdatesPreserveValidProgressAndClearRemovesBothRecords() throws {
+        let defaults = try makeDefaults()
+        let revision = try XCTUnwrap(MusicPlaybackResume.save(sampleArchive(), defaults: defaults))
+        MusicPlaybackResume.saveProgress(revision: revision, index: 0, position: 90, defaults: defaults)
+        for position in [-1, Double.nan, .infinity] {
+            MusicPlaybackResume.saveProgress(revision: revision, index: 0, position: position, defaults: defaults)
+        }
+        XCTAssertEqual(MusicPlaybackResume.load(defaults: defaults)?.position, 90)
+        MusicPlaybackResume.clear(defaults: defaults)
+        XCTAssertNil(defaults.data(forKey: MusicPlaybackResume.progressKey))
+        XCTAssertNil(MusicPlaybackResume.load(defaults: defaults))
+    }
 }

@@ -8,10 +8,6 @@ enum MusicQuality {
     /// （master→atmos_plus→atmos→hires→flac24bit→flac→320k→128k，FR-018/BR-002）。
     static let values = ["128k", "320k", "flac", "flac24bit", "hires", "atmos", "atmos_plus", "master"]
 
-    /// 旧无障碍兼容设置面板（AccessibleSettingsView）的音质档列表：保持该面板既有四档
-    /// 结构与交互语义；档名文案一律经 displayName 输出（T10 收口，与全应用单点一致）。
-    static let legacyPanelTiers = ["128k", "320k", "flac", "flac24bit"]
-
     static func normalized(_ value: String) -> String {
         values.contains(value) ? value : "128k"
     }
@@ -77,6 +73,33 @@ enum MusicQuality {
     var naturalTransition: Bool {
         didSet { defaults.set(naturalTransition, forKey: "music.naturalTransition") }
     }
+
+    #if canImport(Combine)
+    @Published
+    #endif
+    var skipSilence: Bool {
+        didSet { defaults.set(skipSilence, forKey: "music.skipSilence") }
+    }
+
+    #if canImport(Combine)
+    @Published
+    #endif
+    var crossfade: Bool {
+        didSet { defaults.set(crossfade, forKey: "music.crossfade") }
+    }
+
+    #if canImport(Combine)
+    @Published
+    #endif
+    var crossfadeDuration: Double {
+        didSet {
+            let normalized = Self.normalizedCrossfadeDuration(crossfadeDuration)
+            if crossfadeDuration != normalized { crossfadeDuration = normalized }
+            defaults.set(crossfadeDuration, forKey: "music.crossfadeDuration")
+        }
+    }
+
+    var preparesNextTrack: Bool { naturalTransition || crossfade }
 
     #if canImport(Combine)
     @Published
@@ -149,16 +172,6 @@ enum MusicQuality {
     #if canImport(Combine)
     @Published
     #endif
-    var playbackRate: Double {
-        didSet {
-            playbackRate = Self.normalizedPlaybackRate(playbackRate)
-            defaults.set(playbackRate, forKey: "music.playbackRate")
-        }
-    }
-
-    #if canImport(Combine)
-    @Published
-    #endif
     var appearance: String {
         didSet {
             if appearance != Self.normalizedAppearance(appearance) { appearance = "system" }
@@ -176,6 +189,9 @@ enum MusicQuality {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         naturalTransition = defaults.object(forKey: "music.naturalTransition") as? Bool ?? true
+        skipSilence = defaults.object(forKey: "music.skipSilence") as? Bool ?? false
+        crossfade = defaults.object(forKey: "music.crossfade") as? Bool ?? false
+        crossfadeDuration = Self.normalizedCrossfadeDuration(defaults.object(forKey: "music.crossfadeDuration") as? Double ?? 1.5)
         playbackQuality = MusicQuality.normalized(defaults.string(forKey: "music.playbackQuality") ?? "128k")
         downloadQuality = MusicQuality.normalized(defaults.string(forKey: "music.downloadQuality") ?? "128k")
         // Preserve the native app's existing hot-search visibility; upstream defaults to hidden.
@@ -188,7 +204,7 @@ enum MusicQuality {
         allowSourceUpdateAlert = Self.updateAlertEnabled(in: defaults)
         shareClipboardDetection = Self.shareClipboardDetectionEnabled(in: defaults)
         downloadFileNameTemplate = Self.normalizedFileNameTemplate(defaults.string(forKey: "music.downloadFileNameTemplate") ?? "")
-        playbackRate = Self.normalizedPlaybackRate(defaults.object(forKey: "music.playbackRate") as? Double ?? 1.0)
+        defaults.removeObject(forKey: "music.playbackRate")
         appearance = Self.normalizedAppearance(defaults.string(forKey: "music.appearance") ?? "system")
         searchHistory = Self.cleanedHistory(defaults.stringArray(forKey: "music.searchHistory") ?? [])
         Self.migrateDefaultSiteToAggregate(in: defaults)
@@ -240,9 +256,8 @@ enum MusicQuality {
         ["system", "light", "dark"].contains(value) ? value : "system"
     }
 
-    /// Clamps to the 0.5…3.0 speed range; NaN slips through min/max chaining and falls back to the default.
-    private static func normalizedPlaybackRate(_ value: Double) -> Double {
-        value.isFinite ? min(max(value, 0.5), 3.0) : 1.0
+    private static func normalizedCrossfadeDuration(_ value: Double) -> Double {
+        value.isFinite ? min(max(value, 1), 8) : 1.5
     }
 
     private static func cleanedHistory(_ words: [String]) -> [String] {

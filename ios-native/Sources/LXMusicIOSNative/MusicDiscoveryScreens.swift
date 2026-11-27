@@ -78,6 +78,7 @@ private struct HomeToolbar: ToolbarContent {
         ToolbarItem(placement: .navigationBarTrailing) {
             Menu {
                 Button { session.panel = .playlists } label: { Label("歌单管理", systemImage: "music.note.list") }
+                Button { session.panel = .downloads } label: { Label("下载管理", systemImage: "arrow.down.circle") }
                 Button { session.panel = .scripts } label: { Label("音源管理", systemImage: "waveform") }
                 Button { session.panel = .settings } label: { Label("设置", systemImage: "gearshape") }
             } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }

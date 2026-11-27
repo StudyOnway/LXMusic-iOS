@@ -2,6 +2,7 @@
 import SwiftUI
 
 @MainActor struct MusicPreferencesView: View {
+    @EnvironmentObject var session: MusicSession
     @ObservedObject var preferences: MusicPreferences
     @AppStorage("music.defaultSite") private var defaultSite = MusicStation.aggregate.rawValue
     @AppStorage("music.showArtwork") private var showArtwork = true
@@ -9,10 +10,16 @@ import SwiftUI
     @State private var confirmingClearHistory = false
     @State private var confirmingClearURLCache = false
 
+    private var crossfadeDurationText: String {
+        "\(preferences.crossfadeDuration.formatted(.number.precision(.fractionLength(1)))) 秒"
+    }
+
     var body: some View {
         Form {
             Section("播放") {
-                Picker("播放模式", selection: $playMode) {
+                Picker("播放模式", selection: Binding(get: { playMode }, set: { value in
+                    if let mode = MusicPlayMode(rawValue: value) { session.setPlayMode(mode) }
+                })) {
                     Text("顺序").tag("list")
                     Text("列表循环").tag("listLoop")
                     Text("单曲循环").tag("singleLoop")
@@ -20,6 +27,21 @@ import SwiftUI
                     Text("播完停止").tag("none")
                 }
                 Toggle("自然过渡", isOn: $preferences.naturalTransition)
+                Toggle("跳过首尾静音", isOn: $preferences.skipSilence)
+                Toggle("淡入淡出", isOn: $preferences.crossfade)
+                if preferences.crossfade {
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Text("淡化时长")
+                            Spacer()
+                            Text(crossfadeDurationText)
+                        }.accessibilityHidden(true)
+                        Slider(value: $preferences.crossfadeDuration, in: 1...8, step: 0.5) {
+                            Text("淡化时长")
+                        }.accessibilityValue(Text(crossfadeDurationText))
+                            .frame(minHeight: 44)
+                    }
+                }
                 Button("清除播放链接缓存", role: .destructive) { confirmingClearURLCache = true }
             }
 

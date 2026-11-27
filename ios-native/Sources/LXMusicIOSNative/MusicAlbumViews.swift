@@ -349,7 +349,7 @@ struct MusicAlbumDetailScreen: View {
     @State private var publishYear: String?
 
     private var record: MusicAlbumRecord? { library.albumRecord(id: album.id) }
-    private var downloading: Bool { albums.downloadingAlbumID == album.id }
+    private var downloading: Bool { albums.isDownloading(album.id) }
     private var progress: MusicAlbumProgress { MusicAlbumProgress(record?.tracks ?? []) }
     /// 专辑最高音质徽标（T9）：整张曲目 LX types 取最高档；曲目未载入/全无档不显示。
     private var albumQuality: String? { MusicAlbumQuality.highest(across: tracks) }
@@ -470,7 +470,7 @@ struct MusicAlbumDetailScreen: View {
                                 uniquingKeysWith: { current, _ in current })
         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, item in
             MusicAlbumTrackRow(item: item, index: index, state: states[item.id].flatMap {
-                albumTrackStateText($0, downloadingAlbumID: albums.downloadingAlbumID,
+                albumTrackStateText($0, downloadingAlbumID: downloading ? album.id : nil,
                                    downloadingTrackID: albums.downloadingTrackID, albumID: album.id)
             },
                                artworkFile: locations[item.id]?.artwork,
@@ -588,7 +588,7 @@ struct MusicLibraryAlbumScreen: View {
     @State private var publishYear: String?
 
     private var record: MusicAlbumRecord? { library.albumRecord(id: albumID) }
-    private var downloading: Bool { albums.downloadingAlbumID == albumID }
+    private var downloading: Bool { albums.isDownloading(albumID) }
     private var progress: MusicAlbumProgress { MusicAlbumProgress(record?.tracks ?? []) }
     /// 专辑最高音质徽标（T9）：整张已入库曲目 LX types 取最高档；全无档不显示。
     private var albumQuality: String? { MusicAlbumQuality.highest(across: record?.tracks.map(\.item) ?? []) }
@@ -629,7 +629,7 @@ struct MusicLibraryAlbumScreen: View {
                         Text("歌曲").font(.headline).accessibilityAddTraits(.isHeader)
                         ForEach(Array(record.tracks.enumerated()), id: \.element.id) { index, track in
                             MusicAlbumTrackRow(item: track.item, index: index,
-                                               state: albumTrackStateText(track, downloadingAlbumID: albums.downloadingAlbumID,
+                                               state: albumTrackStateText(track, downloadingAlbumID: downloading ? albumID : nil,
                                                                           downloadingTrackID: albums.downloadingTrackID, albumID: albumID),
                                                artworkFile: locations[track.item.id]?.artwork,
                                                showDuration: preferences.showDuration,
