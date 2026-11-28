@@ -5,6 +5,8 @@ struct CatalogQuery: Hashable, Sendable {
     var pageSize = 30
     var category = ""
     var sort = "hot"
+    /// am 流派歌单分类的本地化流派名（搜索词随分类传入；其他站点与 am 总榜不读取）。
+    var genreName = ""
     var offset: Int { (page - 1) * pageSize }
 }
 
@@ -12,6 +14,11 @@ struct CatalogCategory: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
     var group: String = ""
+}
+
+struct CatalogCategoryPage: Sendable {
+    var items: [CatalogCategory]
+    var hasMore: Bool
 }
 
 struct CatalogPage: Sendable {
@@ -37,7 +44,7 @@ struct CatalogRowsPage {
 }
 
 enum MusicSite: String, Codable, CaseIterable, Sendable {
-    case kw, kg, tx, wy, mg
+    case kw, kg, tx, wy, mg, am
 
     var title: String {
         switch self {
@@ -46,17 +53,14 @@ enum MusicSite: String, Codable, CaseIterable, Sendable {
         case .tx: "QQ 音乐"
         case .wy: "网易云音乐"
         case .mg: "咪咕"
+        case .am: "Apple Music"
         }
     }
 }
 
-/// 站点列表（聚合居六站之首并作为默认搜索站点，FR-021 用户 2026-11-22 指令）：
-/// 站点切换菜单、默认站点与搜索页形态共用本模型。
-/// 聚合不是目录站点——NativeCatalog/CatalogItem/BuiltinLyrics 等仍按 MusicSite（五站）适配；
-/// 聚合检索由 AggregateSearchModel 按站点扇出（结构上不含榜单/歌单等浏览面，AC-024）。
-/// rawValue 不变：已持久化 music.defaultSite 旧值由 MusicPreferences 首启一次性迁移为聚合。
+/// 聚合居首并作为默认搜索站点；实际目录操作按 MusicSite 适配。
 enum MusicStation: String, Codable, CaseIterable, Sendable {
-    case aggregate, kw, kg, tx, wy, mg
+    case aggregate, kw, kg, tx, wy, mg, am
 
     var title: String {
         switch self {
@@ -65,17 +69,18 @@ enum MusicStation: String, Codable, CaseIterable, Sendable {
         case .tx: "QQ 音乐"
         case .wy: "网易云音乐"
         case .mg: "咪咕"
+        case .am: "Apple Music"
         case .aggregate: "聚合"
         }
     }
 
-    /// 聚合站进入即聚合检索页（无单站热搜/结果类别选择）；真实目录站保持单站检索形态（AC-021）。
+    /// 聚合没有独立榜单或歌单目录。
     var isAggregate: Bool { self == .aggregate }
 
     /// 真实目录站映射（聚合站为 nil——目录操作按 MusicSite 适配，聚合只在检索编排层扇出）。
     var site: MusicSite? { MusicSite(rawValue: rawValue) }
 
-    /// VoiceOver 命名切换动作朗读名（与可见菜单同源覆盖六站，FR-021；MusicStationPicker 两通道共用）。
+    /// VoiceOver 与可见菜单共用站点名称。
     var switchActionTitle: String { "切换到\(title)" }
 }
 

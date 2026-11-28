@@ -1,0 +1,19 @@
+{
+  "requests": [
+    {"requestKey":"host-music","data":{"source":"kw","action":"musicUrl","info":{"type":"320k","musicInfo":{"songmid":"632"}}}},
+    {"requestKey":"host-apple","data":{"source":"am","action":"musicUrl","info":{"type":"flac","musicInfo":{"songmid":"apple"}}}},
+    {"requestKey":"host-lyric","data":{"source":"kw","action":"lyric","info":{"type":"music","musicInfo":{"songmid":"632"}}}},
+    {"requestKey":"host-quality","data":{"source":"am","action":"musicUrl","info":{"type":"320k","musicInfo":{"songmid":"apple"}}}},
+    {"requestKey":"host-site","data":{"source":"tx","action":"musicUrl","info":{"type":"320k","musicInfo":{"songmid":"632"}}}},
+    {"requestKey":"host-error","data":{"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"songmid":"fail"}}}},
+    {"requestKey":"host-network","data":{"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"songmid":"network"}}}},
+    {"requestKey":"host-invalid","data":{"source":"kw","action":"musicUrl","info":{"type":"flac","musicInfo":{"songmid":"invalid"}}}}
+  ],
+  "http": {
+    "https://fixture.example/632":{"response":{"statusCode":200,"headers":{},"body":{"code":200,"url":"https://media.example/song.mp3"}}},
+    "https://fixture.example/apple":{"response":{"statusCode":200,"headers":{},"body":{"code":200,"url":"https://media.example/apple.m4a"}}},
+    "https://fixture.example/fail":{"response":{"statusCode":200,"headers":{},"body":{"code":403,"message":"API Key失效或鉴权失败"}}},
+    "https://fixture.example/network":{"error":"network unavailable"},
+    "https://fixture.example/invalid":{"response":{"statusCode":200,"headers":{},"body":{"code":200,"url":{"url":"https://media.example/unsupported.m3u8","kind":"apple-hls"}}}}
+  }
+}

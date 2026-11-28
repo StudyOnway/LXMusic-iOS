@@ -1,14 +1,11 @@
 import Foundation
+#if canImport(Combine)
+import Combine
+#endif
 
-/// 聚合站（第六站）检索编排（FR-022/AC-022）：跨五站并行检索、按站点分区展示。
-/// - 每分区持有独立 CatalogPager——分页/去重/失败语义与单站搜索同一套实现；
-/// - loadAll/load 用 TaskGroup 并行发起，单分区失败只落本分区 pager.failure；
-/// - 分区重试 = 对该分区再次 load（CatalogPager 失败页重试语义与单站一致）。
-/// Foundation-only：Linux 离线单测直接覆盖分区模型与失败隔离；UIKit 视图
-/// （MusicDiscoveryScreens.swift）消费本模型，不做第二套状态。
+/// 保留各站游标与失败状态，按批次稳定追加去重结果。
 @MainActor final class AggregateSearchModel {
-    /// 聚合分区固定检索类别（AC-023 歌曲动作集；聚合站无榜单/歌单分类入口，AC-024）。
-    nonisolated static let searchKind: CatalogKind = .song
+    nonisolated static let searchKinds: [CatalogKind] = [.song, .album, .artist]
 
     struct Partition: Identifiable {
         let site: MusicSite
@@ -16,9 +13,25 @@ import Foundation
         var id: MusicSite { site }
     }
 
-    /// 分区固定顺序 = MusicSite.allCases（酷我/酷狗/QQ/网易/咪咕，FR-022 五站）。
     let partitions: [Partition]
     private(set) var queryKey = ""
+    private(set) var kind: CatalogKind = .song
+    #if canImport(Combine)
+    @Published
+    #endif
+    private(set) var items: [CatalogItem] = []
+    #if canImport(Combine)
+    @Published
+    #endif
+    private var activeLoads = 0
+    private var generation = UUID()
+    private var seen = Set<CatalogSearchIdentity>()
+
+    var busy: Bool { activeLoads > 0 }
+    var failedPartitions: [Partition] { partitions.filter { $0.pager.failure != nil } }
+    var nextSites: [MusicSite] {
+        partitions.filter { $0.pager.hasMore && !$0.pager.busy && $0.pager.failure == nil }.map(\.site)
+    }
 
     init(sites: [MusicSite] = MusicSite.allCases) {
         partitions = sites.map { Partition(site: $0, pager: CatalogPager()) }
@@ -27,8 +40,11 @@ import Foundation
     func partition(_ site: MusicSite) -> Partition? { partitions.first { $0.site == site } }
 
     /// 新查询：整组分区重置（分区键带站点；延迟到达的旧页由 CatalogPager 世代守卫拒收）。
-    func reset(for queryKey: String) {
+    func reset(for queryKey: String, kind: CatalogKind = .song) {
+        generation = UUID()
         self.queryKey = queryKey
+        self.kind = kind
+        items = []; seen.removeAll(keepingCapacity: true); activeLoads = 0
         for partition in partitions {
             partition.pager.reset(for: "\(queryKey):\(partition.site.rawValue)")
         }
@@ -37,7 +53,7 @@ import Foundation
     /// 待首载分区：无内容、无失败且未在载入（页面重现不重复加载已就绪分区）。
     func pendingSites() -> [MusicSite] {
         partitions.filter {
-            $0.pager.items.isEmpty && $0.pager.failure == nil && !$0.pager.busy
+            $0.pager.nextPage == 1 && $0.pager.hasMore && $0.pager.failure == nil && !$0.pager.busy
         }.map(\.site)
     }
 
@@ -49,24 +65,34 @@ import Foundation
     /// 并行加载指定分区下一页（首载/翻页/单分区重试共用）；
     /// 单分区失败只写本分区 failure，不阻断其他分区（FR-022/AC-022）。
     func load(sites: [MusicSite], _ fetch: @escaping @Sendable (MusicSite, Int) async throws -> CatalogPage) async {
+        guard !Task.isCancelled else { return }
+        let token = generation
+        activeLoads += 1
+        defer { if generation == token { activeLoads -= 1 } }
         await withTaskGroup(of: Void.self) { group in
             for site in sites {
-                group.addTask { await self.loadOne(site, fetch) }
+                group.addTask { await self.loadOne(site, generation: token, fetch) }
             }
         }
+        guard generation == token else { return }
+        // 同批完成顺序不影响优先级，后续页只追加，不挪动已有结果。
+        items += partitions.flatMap { $0.pager.items }.filter { seen.insert(CatalogSearchIdentity($0)).inserted }
     }
 
-    private func loadOne(_ site: MusicSite, _ fetch: @Sendable (MusicSite, Int) async throws -> CatalogPage) async {
-        guard let pager = partition(site)?.pager else { return }
+    private func loadOne(_ site: MusicSite, generation token: UUID,
+                         _ fetch: @Sendable (MusicSite, Int) async throws -> CatalogPage) async {
+        guard generation == token, !Task.isCancelled, let pager = partition(site)?.pager else { return }
         await pager.loadNext { try await fetch(site, $0) }
+        #if canImport(Combine)
+        if generation == token { objectWillChange.send() }
+        #endif
     }
 
     /// 首屏结果一次性 VoiceOver 公告（五分区并行，逐分区公告会互相顶掉——
     /// 公告语义与 MusicPagedGrid 首页公告一致）。
     func outcomeAnnouncement() -> String {
-        let itemCount = partitions.reduce(0) { $0 + $1.pager.items.count }
         let failedSites = partitions.filter { $0.pager.failure != nil }.map(\.site)
-        return Self.announcement(itemCount: itemCount, failedSites: failedSites)
+        return Self.announcement(itemCount: items.count, failedSites: failedSites)
     }
 
     nonisolated static func announcement(itemCount: Int, failedSites: [MusicSite]) -> String {
@@ -89,7 +115,7 @@ extension AggregateSearchModel: ObservableObject {}
 /// VoiceOver a11y 动作——动作清单在此单点定义，离线可断言与单站一致。
 /// 「歌词」=播放该歌曲（已在播则不重播）并打开播放页歌词覆盖层（T12）。
 enum MusicSongRowAction: String, CaseIterable, Sendable {
-    case download, lyrics, addToPlaylist, shareSong
+    case download, lyrics, addToPlaylist, shareSong, information
 
     var title: String {
         switch self {
@@ -97,6 +123,7 @@ enum MusicSongRowAction: String, CaseIterable, Sendable {
         case .lyrics: "歌词"
         case .addToPlaylist: "添加到歌单"
         case .shareSong: "分享歌曲"
+        case .information: "歌曲信息"
         }
     }
 
@@ -106,6 +133,7 @@ enum MusicSongRowAction: String, CaseIterable, Sendable {
         case .lyrics: "quote.bubble"
         case .addToPlaylist: "text.badge.plus"
         case .shareSong: "square.and.arrow.up"
+        case .information: "info.circle"
         }
     }
 }

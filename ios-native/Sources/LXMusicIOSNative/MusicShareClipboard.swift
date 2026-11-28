@@ -116,7 +116,8 @@ extension SongTokenLink {
 extension AlbumTokenLink {
     /// 还原成专辑目录条目；曲目由详情页按 site+key 重新拉取（链接不携带曲目）。
     var catalogItem: CatalogItem {
-        CatalogItem(site: site, kind: .album, key: key, title: name)
+        CatalogItem(site: site, kind: .album, key: key, title: name,
+                    fields: storefront.map { ["storefront": $0] } ?? [:])
     }
 }
 

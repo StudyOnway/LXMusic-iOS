@@ -1,5 +1,5 @@
 // Derived from lyswhut/lx-music-mobile (Apache-2.0), android/app/src/main/assets/script/user-api-preload.js.
-// Modified by LX Music iOS contributors: JSC compatibility, encoding/zlib, quality extensions and resource limits.
+// Modified by LX Music iOS contributors: JSC compatibility, Ceru v1 bridge, Apple declarations, encoding/zlib and resource limits.
 // See LICENSE, NOTICE and docs/UPSTREAM-AGREEMENT.md.
 'use strict'
 
@@ -159,7 +159,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
   const events = {
     request: null,
   }
-  const allSources = ['kw', 'kg', 'tx', 'wy', 'mg', 'local']
+  const allSources = ['kw', 'kg', 'tx', 'wy', 'mg', 'am', 'local']
   // T5（FR-017）：透传表从官方四档扩为官方四档 + hires/atmos/atmos_plus/master——
   // 脚本声明的这些档不再被过滤（AC-017）；表外未知档仍在 handleInit 交集处拒绝（BR-007 其余不变）。
   const supportQualitys = {
@@ -168,6 +168,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
     tx: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
     wy: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
     mg: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
+    am: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
     local: [],
   }
   const supportActions = {
@@ -176,6 +177,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
     tx: ['musicUrl', 'lyric'],
     wy: ['musicUrl', 'lyric'],
     mg: ['musicUrl', 'lyric'],
+    am: ['musicUrl', 'lyric'],
     xm: ['musicUrl'],
     local: ['musicUrl', 'lyric', 'pic'],
   }
@@ -337,6 +339,16 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
           type: 'music',
           actions: actions.filter(a => userSource.actions.includes(a)),
           qualitys: qualitys.filter(q => userSource.qualitys.includes(q)),
+        }
+      }
+      // am-script-resolve T1（FR-001/BR-003）：运行时接纳——交集完成后脚本未产出 am 条目
+      // （未声明或非 music 声明）时注入固定能力，使未声明 am 的生态脚本可经会话握手解析
+      // Apple 目录取链；已声明 am 的交集结果不变，git/qs 等其他未声明源不注入。
+      if (!sourceInfo.sources.am) {
+        sourceInfo.sources.am = {
+          type: 'music',
+          actions: ['musicUrl'],
+          qualitys: ['320k', 'flac', 'hires'],
         }
       }
     } catch (error) {
@@ -558,6 +570,58 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
     env: 'mobile',
   }
 
+  let executableScript = rawScript
+  // shortcut: single-file Ceru v1 exports only; packaged v2/v3 need their own loader.
+  if (/\bcerumusic\b/.test(rawScript) && /\bmodule\s*\.\s*exports\s*=/.test(rawScript)) {
+    const cerumusic = Object.freeze({
+      env: 'mobile', version: '1.0.0',
+      request(url, options = {}, callback) {
+        if (typeof callback === 'function') return globalThis.lx.request(url, options, callback)
+        return new Promise((resolve, reject) => {
+          globalThis.lx.request(url, options, (error, response) => error ? reject(error) : resolve(response))
+        })
+      },
+      NoticeCenter(type, data) {
+        if (!data || typeof data !== 'object') return
+        const content = typeof data.content === 'string' ? data.content : ''
+        const title = typeof data.title === 'string' ? data.title : ''
+        if (type === 'update') {
+          return globalThis.lx.send(EVENT_NAMES.updateAlert, { log: content || title, updateUrl: data.url })
+            .catch(error => console.warn(error.message))
+        }
+        const message = (title + (content ? ': ' + content : '')).slice(0, 1024)
+        if (type === 'error') console.error(message)
+        else console.log(message)
+      },
+    })
+    globalThis.__lx_load_ceru__ = (run) => {
+      const module = { exports: {} }
+      run(module, cerumusic)
+      const plugin = module.exports
+      if (!plugin || typeof plugin.pluginInfo !== 'object' || !plugin.pluginInfo ||
+          !plugin.sources || typeof plugin.sources !== 'object' || typeof plugin.musicUrl !== 'function') {
+        throw new Error('Invalid Ceru v1 plugin structure')
+      }
+      const sources = Object.create(null)
+      for (const source of allSources) {
+        if (!Object.prototype.hasOwnProperty.call(plugin.sources, source)) continue
+        const declared = plugin.sources[source]
+        if (!declared || !Array.isArray(declared.qualitys) || !declared.qualitys.every(q => typeof q === 'string')) {
+          throw new Error('Invalid Ceru v1 source: ' + source)
+        }
+        sources[source] = { type: 'music', actions: ['musicUrl'], qualitys: declared.qualitys.slice() }
+      }
+      const musicUrl = plugin.musicUrl
+      globalThis.lx.on(EVENT_NAMES.request, ({ action, source, info }) => Promise.resolve().then(() => {
+        if (action !== 'musicUrl') throw new Error('action not support')
+        if (!sources[source] || !sources[source].qualitys.includes(info.type)) throw new Error('Unsupported source or quality')
+        return musicUrl.call(plugin, source, info.musicInfo, info.type)
+      }))
+      globalThis.lx.send(EVENT_NAMES.inited, { sources })
+    }
+    executableScript = '__lx_load_ceru__(function(module, cerumusic) {\n' + rawScript + '\n})'
+  }
+
   // b64FromBytes：字节数组精确 Base64（无 UTF-8 往返，供 btoa 与 zlib 桥共用）。
   const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
   const b64FromBytes = (bytes) => {
@@ -673,4 +737,5 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
   freezeObjectProperty(globalThis)
 
   console.log('Preload finished.')
+  return executableScript
 }

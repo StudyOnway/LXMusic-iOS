@@ -20,6 +20,22 @@ final class ArtistNavigationDecisionTests: XCTestCase {
         XCTAssertEqual(item?.site, .kg)
     }
 
+    func testAppleArtistNavigationKeepsCatalogStorefront() {
+        let item = MusicAlbumArtistRoute.decide(fields: ["artistId": "123", "storefront": "jp", "songmid": "456"],
+                                               site: .am, artistName: "Artist")
+        XCTAssertEqual(item?.fields, ["storefront": "jp"])
+        XCTAssertEqual(item?.key, "123")
+    }
+
+    func testAppleShareLinksRoundTripStorefront() throws {
+        let song = CatalogItem(site: .am, kind: .song, key: "1", title: "Song", fields: ["storefront": "jp"])
+        let songURL = try XCTUnwrap(SongTokenLink(item: song)?.url)
+        XCTAssertEqual(SongTokenLink(url: songURL)?.fields["storefront"], "jp")
+        let album = CatalogItem(site: .am, kind: .album, key: "2", title: "Album", fields: ["storefront": "gb"])
+        let albumURL = try XCTUnwrap(AlbumTokenLink(item: album)?.url)
+        XCTAssertEqual(AlbumTokenLink(url: albumURL)?.storefront, "gb")
+    }
+
     func testDecideReturnsNilForNameOnlyPlatforms() {
         // 现状五站曲目 fields 均未携带歌手 ID（只有 songmid/hash/albumId 等解析参数）。
         let fields = ["songmid": "1", "hash": "h", "albumId": "9"]

@@ -1,5 +1,7 @@
 # Generated playback fixtures
 
+`userapi/ceru-v1*` are original synthetic plugin contract fixtures. They cover exports, request/response bridging, update notices, unsupported operations and load failures; no user scripts, credentials or music are included.
+
 Original synthesized 440 Hz, 0.2 second test tones generated for this repository; no recorded music.
 
 - tone-24bit.flac: ffmpeg sine, 96000 Hz, stereo, FLAC s32 encoder input / 24 bits per sample. PyAV confirms nonzero low eight significant bits.

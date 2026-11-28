@@ -40,7 +40,8 @@ extension MusicAlbumRecord {
     /// 由专辑记录重建目录条目：资料库专辑页「继续添加」时再次调用
     /// addAlbumToLibrary 的入参；id 恒等于记录 id，续传靠它对齐既有记录。
     var catalogItem: CatalogItem {
-        CatalogItem(site: site, kind: .album, key: key, title: title, subtitle: artist, artwork: artwork)
+        CatalogItem(site: site, kind: .album, key: key, title: title, subtitle: artist, artwork: artwork,
+                    fields: tracks.first?.item.fields.filter { $0.key == "storefront" } ?? [:])
     }
 }
 
@@ -58,7 +59,8 @@ enum MusicAlbumArtistRoute {
         guard !artistName.isEmpty else { return nil }
         let id = idFieldKeys.lazy.compactMap { fields[$0] }.first { !$0.isEmpty }
         guard let id else { return nil }
-        return CatalogItem(site: site, kind: .artist, key: id, title: artistName)
+        return CatalogItem(site: site, kind: .artist, key: id, title: artistName,
+                           fields: fields.filter { $0.key == "storefront" })
     }
 }
 
@@ -459,6 +461,10 @@ struct MusicAlbumDetailScreen: View {
     /// 专辑发行年份（T9）：打开页面后台取一次（AlbumInfoClient，咪咕不接）；
     /// 失败/无数据静默降级为 nil，信息行相应片段缺席，绝不阻塞页面（BR-005）。
     private func loadPublishYear() async {
+        if let year = MusicAlbumYear.parse(album.fields["publishTime"] ?? "") {
+            publishYear = year
+            return
+        }
         publishYear = await AlbumInfoClient().publishYear(site: album.site, key: album.key)
     }
 

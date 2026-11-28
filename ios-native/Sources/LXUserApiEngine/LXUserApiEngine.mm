@@ -506,7 +506,7 @@ static JSValue *LXZlibValue(JSValue *arg, BOOL compressing) {
 
   // lx_setup(key, id, name, desc, version, author, homepage, rawScript)（QuickJS.java:143）
   JSValue *setup = _ctx.globalObject[@"lx_setup"];
-  [setup callWithArguments:@[
+  JSValue *executableScript = [setup callWithArguments:@[
     _key,
     [self stringField:@"id" defaultValue:@""],
     [self stringField:@"name" defaultValue:@"Unknown"],
@@ -523,7 +523,7 @@ static JSValue *LXZlibValue(JSValue *arg, BOOL compressing) {
   }
 
   // 用户脚本求值与加载结果判定（QuickJS.java:159-183）
-  [_ctx evaluateScript:[self stringField:@"script" defaultValue:@""]];
+  [_ctx evaluateScript:[executableScript toString]];
   if (_ctx.exception) {
     NSString *msg = LXJSExceptionMessage(_ctx);
     [self callJS:@[_key, @"__run_error__"]]; // preload 置 isInitedApi（preload:265-267），异常忽略

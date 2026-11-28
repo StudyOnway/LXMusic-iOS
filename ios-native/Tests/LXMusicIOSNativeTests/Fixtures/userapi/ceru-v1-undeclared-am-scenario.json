@@ -1,0 +1,6 @@
+{
+  "requests": [
+    {"requestKey":"host-am","data":{"source":"am","action":"musicUrl","info":{"type":"flac","musicInfo":{"songmid":"apple"}}}}
+  ],
+  "http": {}
+}

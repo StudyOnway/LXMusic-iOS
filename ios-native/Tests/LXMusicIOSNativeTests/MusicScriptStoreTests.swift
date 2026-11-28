@@ -26,7 +26,8 @@ private final class ScriptURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
-@MainActor private final class ScriptTestHost: MusicScriptHosting {
+/// 桩脚本引擎宿主（store 级与 switchSource 端到端 MusicCrossSiteSwitcherTests 共用）。
+@MainActor final class ScriptTestHost: MusicScriptHosting {
     typealias Object = MusicScriptWire.Object
     var onScriptAction: ((Object) -> Void)?
     var sent: ((String, Object) -> Void)?
@@ -34,13 +35,18 @@ private final class ScriptURLProtocol: URLProtocol {
     var destroyed = false
     var actions = ["musicUrl", "lyric"]
     var qualities = ["320k"]
+    var site = "kg"
+    /// 额外声明站点能力（switchSource 端到端：跨站候选需站点匹配的源）；默认空 = 既有单站点行为。
+    var extraSites: [String: Object] = [:]
 
     func loadScript(scriptInfo: Object) {
         loaded = scriptInfo
         if scriptInfo["name"] as? String == "Broken" {
             onScriptAction?(["action": "init", "errorMessage": "syntax error", "data": "{\"status\":false,\"info\":null}"])
         } else {
-            event("init", ["status": true, "info": ["sources": ["kg": ["actions": actions, "qualitys": qualities, "type": "music"] as Object]]])
+            var sources: [String: Object] = [site: ["actions": actions, "qualitys": qualities, "type": "music"] as Object]
+            for (name, capability) in extraSites { sources[name] = capability }
+            event("init", ["status": true, "info": ["sources": sources]])
         }
     }
     func sendAction(action: String, info: String) { sent?(action, try! MusicScriptWire.decode(info)) }
@@ -70,8 +76,25 @@ private final class ScriptURLProtocol: URLProtocol {
         config.protocolClasses = [ScriptURLProtocol.self]
         return URLSession(configuration: config)
     }
+    /// am 端到端桩传输（AMStubURLProtocol 捕获脚本出站请求体）。
+    private func stubbedHTTP() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AMStubURLProtocol.self]
+        return URLSession(configuration: config)
+    }
     private func script(_ name: String) throws -> MusicScript {
         try MusicScript.preview(Data("/* @name \(name) */\nlx.on()".utf8), origin: "test.js")
+    }
+    /// am 目录项（T2）：songmid = Apple ID、无 hash；storefront 沿用既有 Apple 用例口径（fields 透传不删）。
+    private let amItem = CatalogItem(site: .am, kind: .song, key: "536115195", title: "Song",
+                                     fields: ["songmid": "536115195", "storefront": "tw"])
+    /// T1 注入形态的 am 会话能力：musicUrl 单动作 + 固定三档（注入载荷本身由 UserApiPreloadJSTests 锁定）。
+    private func amStore(named name: String) async throws -> (host: ScriptTestHost, store: MusicScriptStore) {
+        let host = ScriptTestHost()
+        host.site = "am"; host.actions = ["musicUrl"]; host.qualities = ["320k", "flac", "hires"]
+        let store = MusicScriptStore(file: try location()) { host }
+        try await store.enable(script(name))
+        return (host, store)
     }
 
     func testPreviewImportAndRelaunchNeverRunDisabledCode() async throws {
@@ -138,6 +161,333 @@ private final class ScriptURLProtocol: URLProtocol {
         XCTAssertNotNil(store.loadError)
         XCTAssertThrowsError(try store.importDisabled(script("New")))
         XCTAssertEqual(try Data(contentsOf: file), bad)
+    }
+
+    func testAppleDeclarationPreservesIDStorefrontAndNegotiatedQuality() async throws {
+        let host = ScriptTestHost(), store = MusicScriptStore(file: try location()) { host }
+        host.site = "am"
+        host.actions = ["musicUrl"]
+        host.qualities = ["320k", "flac"]
+        try await store.enable(script("Apple source"))
+        let apple = CatalogItem(site: .am, kind: .song, key: "536115195", title: "Song",
+                                fields: ["songmid": "536115195", "storefront": "tw"])
+        host.sent = { _, request in
+            let data = request["data"] as! Object, info = data["info"] as! Object
+            let song = info["musicInfo"] as! Object
+            XCTAssertEqual(data["source"] as? String, "am")
+            XCTAssertEqual(info["type"] as? String, "flac")
+            XCTAssertEqual(song["songmid"] as? String, "536115195")
+            XCTAssertEqual(song["storefront"] as? String, "tw")
+            XCTAssertNil(song["hash"])
+            host.reply(request, value: "https://media.example/apple.m4a", type: "flac", site: "am")
+        }
+        let reply = try await store.musicURLInfo(for: apple, quality: "flac", allowRotation: false)
+        XCTAssertEqual(reply.url.absoluteString, "https://media.example/apple.m4a")
+        XCTAssertEqual(reply.type, "flac")
+    }
+
+    // MARK: am 透传（am-script-resolve T2：FR-002/FR-003/FR-004，AC-003/AC-004/AC-005）
+    // 会话能力表 am 条目按 T1 注入形态给定（载荷由 UserApiPreloadJSTests 锁定），此处锁定
+    // Swift 侧既有协商/降档/双入口机制对 am 的端到端行为。
+
+    /// FR-002（AC-003）：am 请求信封顶层恰 {source, action, info}、info 顶层恰 {type, musicInfo}
+    /// ——无店面等契约外字段；musicId 语义落在 musicInfo.songmid（Apple ID）；musicInfo 内
+    /// fields 透传为既有行为（与上方 Apple 用例口径一致，不断言删除）。
+    func testAMRequestEnvelopeCarriesOnlyContractFields() async throws {
+        let (host, store) = try await amStore(named: "AM contract")
+        host.sent = { _, request in
+            let data = request["data"] as! Object, info = data["info"] as! Object
+            XCTAssertEqual(data.keys.sorted(), ["action", "info", "source"]) // 契约字段恰好三个
+            XCTAssertEqual(data["source"] as? String, "am")
+            XCTAssertEqual(data["action"] as? String, "musicUrl")
+            XCTAssertEqual(info.keys.sorted(), ["musicInfo", "type"])
+            XCTAssertEqual(info["type"] as? String, "flac") // 协商档直达信封
+            XCTAssertNil(data["storefront"]); XCTAssertNil(info["storefront"]) // 店面不在契约顶层
+            let song = info["musicInfo"] as! Object
+            XCTAssertEqual(song["songmid"] as? String, "536115195") // musicId = songmid
+            XCTAssertEqual(song["source"] as? String, "am")
+            XCTAssertEqual(song["storefront"] as? String, "tw") // musicInfo fields 透传既有行为
+            XCTAssertNil(song["hash"]) // am 目录项无 hash
+            host.reply(request, value: "https://media.example/apple.m4a", type: "flac", site: "am")
+        }
+        let reply = try await store.musicURLInfo(for: amItem, quality: "flac", allowRotation: false)
+        XCTAssertEqual(reply.url.absoluteString, "https://media.example/apple.m4a")
+        XCTAssertEqual(reply.type, "flac")
+        XCTAssertNil(reply.downgrade) // 首试档即交付档，无降档信息
+        // 注入 am 只声明 musicUrl：lyric 在能力校验处拒绝，无载荷抵达脚本
+        var sent = 0
+        host.sent = { _, _ in sent += 1 }
+        do { _ = try await store.lyric(for: amItem); XCTFail() }
+        catch { XCTAssertEqual(error.localizedDescription, "当前音源不提供该站点的歌词。") }
+        XCTAssertEqual(sent, 0)
+    }
+
+    /// FR-003（AC-003）：am 按注入档 ['320k','flac','hires'] 协商首试档——请求档在声明内直取；
+    /// 请求档未声明时按固定链取最近声明档（低档优先、无低档取声明内最低更高档），单次请求直达。
+    func testAMQualityNegotiationWithinInjectedTiers() async throws {
+        let examples: [(String, String)] = [
+            ("hires", "hires"), ("flac", "flac"), ("320k", "320k"),
+            ("flac24bit", "flac"), // flac24bit 未声明 → 链内最近声明档
+            ("master", "hires"),   // master/atmos_plus/atmos/flac24bit 未声明 → 首个声明档
+            ("128k", "320k"),      // 无更低声明档 → 声明内最低更高档
+        ]
+        for (requested, expected) in examples {
+            let (host, store) = try await amStore(named: "AM negotiate")
+            var requestCount = 0
+            host.sent = { _, request in
+                requestCount += 1
+                let data = request["data"] as! Object, info = data["info"] as! Object
+                XCTAssertEqual(data["source"] as? String, "am")
+                XCTAssertEqual(info["type"] as? String, expected)
+                host.reply(request, value: "https://media.example/\(expected)", type: expected, site: "am")
+            }
+            let info = try await store.musicURLInfo(for: amItem, quality: requested, allowRotation: false)
+            XCTAssertEqual(info.url.lastPathComponent, expected)
+            XCTAssertEqual(info.type, expected)
+            XCTAssertEqual(requestCount, 1) // 首试成功即停：不触及后续档
+            if MusicQuality.downgrades(from: requested).contains(expected) {
+                XCTAssertEqual(info.downgrade?.from, requested)
+                XCTAssertEqual(info.downgrade?.to, expected)
+            } else {
+                XCTAssertNil(info.downgrade)
+            }
+        }
+    }
+
+    /// FR-003/FR-010（AC-004）：am 取链失败在注入档内沿固定链降档——hires→flac→320k；
+    /// flac24bit/128k 未声明全程跳过，链底 320k 穷尽即抛。
+    func testAMDowngradeSequenceStaysWithinInjectedTiers() async throws {
+        let (host, store) = try await amStore(named: "AM 链降档")
+        var requested = [String]()
+        host.sent = { _, request in
+            let tier = self.tier(of: request)
+            requested.append(tier)
+            if tier == "hires" { host.reply(request, value: "https://dl.example/AIM00abc.mflac?guid=1", type: tier, site: "am") } // 加密容器
+            else { host.reply(request, value: "https://cdn.example.com/am.flac", type: tier, site: "am") }
+        }
+        let first = try await store.musicURLInfo(for: amItem, quality: "hires", allowRotation: false)
+        XCTAssertEqual(requested, ["hires", "flac"])
+        XCTAssertEqual(first.url.absoluteString, "https://cdn.example.com/am.flac")
+        XCTAssertEqual(first.downgrade?.from, "hires")
+        XCTAssertEqual(first.downgrade?.to, "flac")
+
+        let (midHost, midStore) = try await amStore(named: "AM 链到底")
+        var midTiers = [String]()
+        midHost.sent = { _, request in
+            let tier = self.tier(of: request)
+            midTiers.append(tier)
+            switch tier {
+            case "hires": midHost.reply(request, value: "https://dl.example/x.mflac", type: tier, site: "am")
+            case "flac": midHost.reply(request, value: "https://aqqmusic.tc.qq.com/", type: tier, site: "am") // 裸域名病态
+            default: midHost.reply(request, value: "https://cdn.example.com/am.mp3", type: tier, site: "am")
+            }
+        }
+        let second = try await midStore.musicURLInfo(for: amItem, quality: "hires", allowRotation: false)
+        XCTAssertEqual(midTiers, ["hires", "flac", "320k"]) // flac24bit 未声明跳过
+        XCTAssertEqual(second.downgrade?.from, "hires")
+        XCTAssertEqual(second.downgrade?.to, "320k")
+
+        let (endHost, endStore) = try await amStore(named: "AM 链穷尽")
+        var asked = 0
+        endHost.sent = { _, request in
+            asked += 1
+            endHost.event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "取链失败"])
+        }
+        do { _ = try await endStore.musicURLInfo(for: amItem, quality: "hires", allowRotation: false); XCTFail() }
+        catch { XCTAssertEqual(error.localizedDescription, "取链失败") } // 既有契约：保持底层原因
+        XCTAssertEqual(asked, 3) // 链底 320k 穷尽即抛；未声明的 128k 不触及
+    }
+
+    /// FR-004（AC-005）：播放（musicURLInfo）与下载（musicURL 兼容包装）命中同一 resolve 入口
+    /// ——两条入口对 am 执行同一首试档＋同源降档链，取得同一直链。
+    func testAMPlaybackAndDownloadShareResolveChain() async throws {
+        let (host, store) = try await amStore(named: "AM 双入口")
+        var requested = [String]()
+        host.sent = { _, request in
+            let tier = self.tier(of: request)
+            requested.append(tier)
+            if tier == "hires" { host.reply(request, value: "https://dl.example/AIM00abc.mflac?guid=1", type: tier, site: "am") }
+            else { host.reply(request, value: "https://cdn.example.com/am.flac", type: tier, site: "am") }
+        }
+        let playback = try await store.musicURLInfo(for: amItem, quality: "hires")
+        let download = try await store.musicURL(for: amItem, quality: "hires")
+        XCTAssertEqual(requested, ["hires", "flac", "hires", "flac"]) // 两入口各自走同一降档序列
+        XCTAssertEqual(playback.url.absoluteString, "https://cdn.example.com/am.flac")
+        XCTAssertEqual(download.absoluteString, playback.url.absoluteString)
+        XCTAssertEqual(playback.downgrade?.from, "hires")
+        XCTAssertEqual(playback.downgrade?.to, "flac")
+    }
+
+    /// T2 对照锚点（T1 注入前形态）：能力表无 am 条目时 am 解析在能力校验处拒绝，无载荷抵达脚本
+    /// ——证明 am 解析依赖注入/声明的能力，Swift 侧无硬编码 am 路径。
+    func testAMWithoutDeclaredCapabilityNeverReachesScript() async throws {
+        let host = ScriptTestHost(), store = MusicScriptStore(file: try location()) { host }
+        host.site = "kw"; host.actions = ["musicUrl", "lyric"]; host.qualities = ["128k", "320k"]
+        try await store.enable(script("No am"))
+        var sent = 0
+        host.sent = { _, _ in sent += 1 }
+        do { _ = try await store.musicURLInfo(for: amItem, quality: "flac", allowRotation: false); XCTFail() }
+        catch { XCTAssertEqual(error.localizedDescription, "当前音源不支持该站点的播放地址。") }
+        XCTAssertEqual(sent, 0)
+    }
+
+    // MARK: am 失败归因与换源（am-script-resolve T3：FR-005/BR-002/AC-006）
+    // 后端业务失败（HTTP 500 / 200 但无可用 URL）由桩宿主按脚本侧真实行为模拟（status:false +
+    // 脚本错误文案）；断言上层走既有档链穷尽 → 源名归因 → 池轮换路径，对 am 无任何特判。
+
+    /// FR-005（AC-006）：am 源后端 500——注入档链穷尽（3 档全试，无 am 特判）后轮换下一启用源；
+    /// 失败源保留池中，下轮解析仍从池首参与。
+    func testAMBackendFailureRotatesToNextEnabledSource() async throws {
+        var hosts = [ScriptTestHost]()
+        var declared = [["320k", "flac", "hires"], ["320k", "flac"]] // 池首 = T1 注入形态 am 源
+        let store = MusicScriptStore(file: try location()) {
+            let host = ScriptTestHost()
+            host.site = "am"; host.actions = ["musicUrl"] // 两源均 am 可解析（轮换目标需能取链 .am 条目）
+            host.qualities = declared.removeFirst()
+            hosts.append(host); return host
+        }
+        let pool = try [script("矅芒音源"), script("星轨音源")]
+        for source in pool { try await store.enable(source) }
+        var asked = [0, 0]
+        var failedTiers = [String]()
+        hosts[0].sent = { _, request in
+            asked[0] += 1
+            failedTiers.append(self.tier(of: request))
+            hosts[0].event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "HTTP 500"])
+        }
+        hosts[1].sent = { _, request in
+            asked[1] += 1
+            hosts[1].reply(request, value: "https://media.example/failover.flac", type: self.tier(of: request), site: "am")
+        }
+        let resolved = try await store.musicURLInfo(for: amItem, quality: "hires")
+        XCTAssertEqual(failedTiers, ["hires", "flac", "320k"]) // 注入档链穷尽；未声明的 128k 不触及
+        XCTAssertEqual(asked, [3, 1]) // 穷尽后轮换，接续源一次命中
+        XCTAssertEqual(resolved.url.absoluteString, "https://media.example/failover.flac")
+        XCTAssertEqual(resolved.source.id, pool[1].id)
+        XCTAssertEqual(store.enabledIDs, pool.map(\.id)) // 失败源不移出池
+        hosts[0].sent = { _, request in
+            asked[0] += 1
+            hosts[0].reply(request, value: "https://media.example/recovered.flac", type: self.tier(of: request), site: "am")
+        }
+        let recovered = try await store.musicURLInfo(for: amItem, quality: "flac")
+        XCTAssertEqual(recovered.source.id, pool[0].id) // 每轮解析仍从池首开始
+        XCTAssertEqual(asked, [4, 1])
+    }
+
+    // MARK: 播放会话级负缓存（am-crosssite-play T3：FR-005/BR-003/AC-007）
+    // 同一次播放内已失败（条目,音源）组合不再发请求（请求计数断言）；跳过决策以可选参数
+    // 注入 resolve，不注入时行为与既有池序契约逐字节一致（上一测试即回归门）。
+
+    /// 同一(条目,音源)组合在注入负缓存的解析中失败后：重试零请求、全组合已失败时零请求抛出；
+    /// 显式新播放（reset）后恢复既有契约——解析仍从池首开始，失败源重新可用。
+    func testSessionNegativeCacheSuppressesFailedCombosWithinOnePlayback() async throws {
+        var hosts = [ScriptTestHost]()
+        var declared = [["320k", "flac", "hires"], ["320k", "flac"]] // 池首 = T1 注入形态 am 源
+        let store = MusicScriptStore(file: try location()) {
+            let host = ScriptTestHost()
+            host.site = "am"; host.actions = ["musicUrl"]
+            host.qualities = declared.removeFirst()
+            hosts.append(host); return host
+        }
+        let pool = try [script("矅芒音源"), script("星轨音源")]
+        for source in pool { try await store.enable(source) }
+        let cache = MusicSourceNegativeCache()
+        var asked = [0, 0]
+        hosts[0].sent = { _, request in
+            asked[0] += 1
+            hosts[0].event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "HTTP 500"])
+        }
+        hosts[1].sent = { _, request in
+            asked[1] += 1
+            hosts[1].event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "HTTP 500"])
+        }
+        do { _ = try await store.musicURLInfo(for: amItem, quality: "hires", negativeCache: cache); XCTFail() }
+        catch { XCTAssertEqual(error.localizedDescription, "HTTP 500") } // 池穷尽：既有归因契约
+        XCTAssertEqual(asked, [3, 2]) // 池首轮换（S2 对 hires 协商为 flac→320k），两源全组合已试
+        do { _ = try await store.musicURLInfo(for: amItem, quality: "hires", negativeCache: cache); XCTFail() }
+        catch { XCTAssertEqual(error.localizedDescription, "本次播放已试音源均失败。") }
+        XCTAssertEqual(asked, [3, 2]) // 已失败组合不再发请求（请求计数不变）
+        cache.reset() // 显式新播放
+        hosts[0].sent = { _, request in
+            asked[0] += 1
+            hosts[0].reply(request, value: "https://media.example/recovered.flac", type: self.tier(of: request), site: "am")
+        }
+        let recovered = try await store.musicURLInfo(for: amItem, quality: "hires", negativeCache: cache)
+        XCTAssertEqual(recovered.source.id, pool[0].id) // 每轮解析仍从池首开始（负缓存仅会话内）
+        XCTAssertEqual(asked, [4, 2])
+    }
+
+    /// 负缓存按（条目,音源）组合精确作用域：换站循环中候选 X 的池内全失败不抑制候选 Y
+    /// （异条目同源仍完整走池）；候选 Y 自身失败的组合在同一播放内零请求。
+    func testSessionNegativeCacheIsScopedPerItemAcrossCandidates() async throws {
+        var hosts = [ScriptTestHost]()
+        var declared = [["320k", "flac", "hires"], ["320k", "flac"]]
+        let store = MusicScriptStore(file: try location()) {
+            let host = ScriptTestHost()
+            host.site = "am"; host.actions = ["musicUrl"]
+            host.qualities = declared.removeFirst()
+            hosts.append(host); return host
+        }
+        let pool = try [script("矅芒音源"), script("星轨音源")]
+        for source in pool { try await store.enable(source) }
+        let cache = MusicSourceNegativeCache()
+        var asked = [0, 0]
+        var secondSucceeds = false
+        hosts[0].sent = { _, request in
+            asked[0] += 1
+            hosts[0].event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "HTTP 500"])
+        }
+        hosts[1].sent = { _, request in
+            asked[1] += 1
+            if secondSucceeds {
+                hosts[1].reply(request, value: "https://media.example/failover.flac", type: self.tier(of: request), site: "am")
+            } else {
+                hosts[1].event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "HTTP 500"])
+            }
+        }
+        let candidateX = CatalogItem(site: .am, kind: .song, key: "1", title: "X", fields: ["songmid": "1"])
+        let candidateY = CatalogItem(site: .am, kind: .song, key: "2", title: "Y", fields: ["songmid": "2"])
+        do { _ = try await store.musicURLInfo(for: candidateX, quality: "hires", negativeCache: cache); XCTFail() }
+        catch { XCTAssertEqual(error.localizedDescription, "HTTP 500") }
+        XCTAssertEqual(asked, [3, 2]) // 候选 X：池穷尽，全组合入负缓存
+        secondSucceeds = true
+        let landed = try await store.musicURLInfo(for: candidateY, quality: "hires", negativeCache: cache)
+        XCTAssertEqual(asked, [6, 3]) // 候选 Y 是新条目：S1 完整重走档链（未被 X 的失败抑制），S2 首档命中
+        XCTAssertEqual(landed.source.id, pool[1].id)
+        let retried = try await store.musicURLInfo(for: candidateY, quality: "hires", negativeCache: cache)
+        XCTAssertEqual(asked, [6, 4]) // (Y,S1) 已失败零请求；(Y,S2) 成功组合未入缓存，一次复用
+        XCTAssertEqual(retried.source.id, pool[1].id)
+    }
+
+    /// FR-011/BR-002（AC-006）：am 源穷尽——localizedDescription 保持底层原因（既有契约），
+    /// 源名由 MusicFallbackNotice.attributed 组装进用户可见文案；500 与「无 URL」两种后端
+    /// 业务失败形态同走既有路径，无 am 特判。
+    func testAMFailureExhaustionKeepsReasonAndAttributesSourceName() async throws {
+        let (downHost, downStore) = try await amStore(named: "琥珀音源") // 后端 500：脚本回传「HTTP 500」
+        var downAsked = 0
+        downHost.sent = { _, request in
+            downAsked += 1
+            downHost.event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "HTTP 500"])
+        }
+        do { _ = try await downStore.musicURLInfo(for: amItem, quality: "hires", allowRotation: false); XCTFail() }
+        catch {
+            XCTAssertEqual(error.localizedDescription, "HTTP 500") // 既有契约：底层原因透传
+            XCTAssertEqual(MusicFallbackNotice.attributed(error), "琥珀音源：HTTP 500") // FR-011 源名归因
+        }
+        XCTAssertEqual(downAsked, 3) // 注入档链穷尽（hires→flac→320k），无 am 特判
+
+        let (emptyHost, emptyStore) = try await amStore(named: "晨风音源") // 200 但无可用 URL：preload 对非 http 回包统一拒绝
+        var emptyAsked = 0
+        emptyHost.sent = { _, request in
+            emptyAsked += 1
+            emptyHost.event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "failed"])
+        }
+        do { _ = try await emptyStore.musicURLInfo(for: amItem, quality: "flac", allowRotation: false); XCTFail() }
+        catch {
+            XCTAssertEqual(error.localizedDescription, "failed")
+            XCTAssertEqual(MusicFallbackNotice.attributed(error), "晨风音源：failed")
+        }
+        XCTAssertEqual(emptyAsked, 2) // flac→320k
     }
 
     func testConcurrentActionEnvelopesAndReverseOrderReplies() async throws {
@@ -1006,5 +1356,173 @@ private final class ScriptURLProtocol: URLProtocol {
         XCTAssertEqual(url.absoluteString, "https://media.example/track.mp3"); XCTAssertEqual(lyric, "[00:01]Title")
         try store.disable()
     }
+
+    // MARK: am-script-resolve T2 真实引擎端到端（真实 preload + UserApiEngineHost，形态同上方既有引擎用例）
+    // 未声明 am 的 LX 形态脚本经 preload T1 注入获得 am 能力；脚本出站请求由 AMStubURLProtocol 捕获。
+    // Linux host 引擎守卫不可用，与既有引擎用例同样编译排除，Apple 平台执行。
+
+    /// 未声明 am 的 LX 形态 fixture（声明 kw）：musicUrl 把 {source, musicId(=songmid), quality(=协商档)}
+    /// POST 至桩端点（ceru-v1 同型取链），信封/信包顶层键集经自定义头回传供契约断言。
+    private static let amFixtureCode = #"""
+    /** @name am passthrough fixture */
+    const {on, send, request, EVENT_NAMES} = globalThis.lx;
+    on(EVENT_NAMES.request, async ({source, action, info}) => {
+      if (action !== 'musicUrl') return '[00:01]am';
+      return new Promise((resolve, reject) => request('https://stub.example/am/resolve', {
+        method: 'post',
+        body: JSON.stringify({source, musicId: info.musicInfo.songmid, quality: info.type}),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-LX-Envelope-Keys': Object.keys({source, action, info}).sort().join(','),
+          'X-LX-Info-Keys': Object.keys(info).sort().join(',')
+        }
+      }, (err, resp) => err ? reject(err) : resolve(resp.body.url)));
+    });
+    send(EVENT_NAMES.inited, {sources:{kw:{type:'music',actions:['musicUrl','lyric'],qualitys:['128k','320k']}}});
+    """#
+
+    private func enableAMFixture() async throws -> MusicScriptStore {
+        AMStubURLProtocol.reset()
+        addTeardownBlock { AMStubURLProtocol.reset() }
+        let file = try location()
+        let doc = file.deletingLastPathComponent().appendingPathComponent("am-source.js")
+        try Data(Self.amFixtureCode.utf8).write(to: doc)
+        let store = MusicScriptStore(file: file, http: stubbedHTTP())
+        let preview = try await store.preview(document: doc)
+        try await store.enable(preview)
+        return store
+    }
+
+    /// FR-002/FR-003（AC-003）：真实引擎端到端——出站请求体恰为 {source:'am', musicId:<songmid>,
+    /// quality:<协商档>}；信封顶层恰 {source, action, info}、info 顶层恰 {type, musicInfo}
+    /// （无店面等契约外字段；musicInfo 内 fields 透传为既有行为，不断言删除）。
+    func testAMContractBodyThroughNativeEngine() async throws {
+        let store = try await enableAMFixture()
+        AMStubURLProtocol.install { _ in (200, #"{"code":0,"url":"https://media.example/apple.m4a"}"#) }
+        let reply = try await store.musicURLInfo(for: amItem, quality: "flac", allowRotation: false)
+        XCTAssertEqual(reply.url.absoluteString, "https://media.example/apple.m4a")
+        XCTAssertEqual(reply.type, "flac")
+        XCTAssertNil(reply.downgrade) // 请求档在注入档内直取
+        try store.disable()
+        let bodies = AMStubURLProtocol.recordedBodies, headerSets = AMStubURLProtocol.recordedHeaders
+        XCTAssertEqual(bodies.count, 1)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bodies[0]) as? Object)
+        XCTAssertEqual(body.keys.sorted(), ["musicId", "quality", "source"]) // 契约字段恰好三个
+        XCTAssertEqual(body["source"] as? String, "am")
+        XCTAssertEqual(body["musicId"] as? String, "536115195") // musicId = songmid（Apple ID）
+        XCTAssertEqual(body["quality"] as? String, "flac")
+        let headers = try XCTUnwrap(headerSets.first)
+        func header(_ name: String) -> String? { headers.first { $0.key.lowercased() == name }?.value }
+        XCTAssertEqual(header("x-lx-envelope-keys"), "action,info,source") // 信封顶层契约
+        XCTAssertEqual(header("x-lx-info-keys"), "musicInfo,type") // info 顶层契约——无店面等契约外字段
+    }
+
+    /// FR-003/FR-010（AC-004）：真实引擎端到端——am 沿注入档 ['320k','flac','hires'] 首试＋降档
+    /// （hires 病态失败 → flac 成功）；请求档未声明（flac24bit）协商到注入档 flac 首试；
+    /// 未声明档全程未触及。
+    func testAMNegotiationAndDowngradeThroughNativeEngine() async throws {
+        let store = try await enableAMFixture()
+        AMStubURLProtocol.install { request in
+            guard let map = try? JSONSerialization.jsonObject(with: AMStubURLProtocol.bodyData(of: request)) as? [String: Any] else {
+                return (200, #"{"code":0,"url":"https://bare.example/"}"#)
+            }
+            switch map["quality"] as? String ?? "" {
+            case "flac": return (200, #"{"code":0,"url":"https://cdn.example.com/am.flac"}"#)
+            case "320k": return (200, #"{"code":0,"url":"https://cdn.example.com/am.mp3"}"#)
+            default: return (200, #"{"code":0,"url":"https://bare.example/"}"#) // 裸域名病态 → 闸门失败降档
+            }
+        }
+        let reply = try await store.musicURLInfo(for: amItem, quality: "hires", allowRotation: false)
+        XCTAssertEqual(reply.url.absoluteString, "https://cdn.example.com/am.flac")
+        XCTAssertEqual(reply.type, "flac")
+        XCTAssertEqual(reply.downgrade?.from, "hires")
+        XCTAssertEqual(reply.downgrade?.to, "flac")
+        let negotiated = try await store.musicURLInfo(for: amItem, quality: "flac24bit", allowRotation: false)
+        XCTAssertEqual(negotiated.url.absoluteString, "https://cdn.example.com/am.flac")
+        XCTAssertEqual(negotiated.downgrade?.from, "flac24bit")
+        XCTAssertEqual(negotiated.downgrade?.to, "flac")
+        let qualities = AMStubURLProtocol.recordedBodies.compactMap { data -> String? in
+            guard let map = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return map["quality"] as? String
+        }
+        XCTAssertEqual(qualities, ["hires", "flac", "flac"]) // 首试档＋同源降档；flac24bit/128k 未声明未触及
+        try store.disable()
+    }
+
+    /// FR-004（AC-005）：真实引擎端到端——播放（musicURLInfo）与下载（musicURL 包装）经同一
+    /// resolve 链，各自执行同一首试档＋同源降档序列并取得同一直链。
+    func testAMPlaybackAndDownloadThroughNativeEngine() async throws {
+        let store = try await enableAMFixture()
+        AMStubURLProtocol.install { request in
+            guard let map = try? JSONSerialization.jsonObject(with: AMStubURLProtocol.bodyData(of: request)) as? [String: Any],
+                  map["quality"] as? String == "flac" else {
+                return (200, #"{"code":0,"url":"https://bare.example/"}"#)
+            }
+            return (200, #"{"code":0,"url":"https://cdn.example.com/am.flac"}"#)
+        }
+        let playback = try await store.musicURLInfo(for: amItem, quality: "hires")
+        let download = try await store.musicURL(for: amItem, quality: "hires")
+        let qualities = AMStubURLProtocol.recordedBodies.compactMap { data -> String? in
+            guard let map = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return map["quality"] as? String
+        }
+        XCTAssertEqual(qualities, ["hires", "flac", "hires", "flac"]) // 两入口各自走同一降档序列
+        XCTAssertEqual(playback.url.absoluteString, "https://cdn.example.com/am.flac")
+        XCTAssertEqual(download.absoluteString, playback.url.absoluteString)
+        XCTAssertEqual(playback.downgrade?.from, "hires")
+        XCTAssertEqual(playback.downgrade?.to, "flac")
+        try store.disable()
+    }
     #endif
+}
+
+/// am 端到端桩（T2）：捕获脚本出站请求（body/headers），响应由用例闭包编程。
+/// static 状态跨 URLProtocol 会话队列访问，按 CheckURLProtocol 既有模式加锁。
+private final class AMStubURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: ((URLRequest) -> (Int, String))?
+    nonisolated(unsafe) private static var bodies = [Data]()
+    nonisolated(unsafe) private static var headers = [[String: String]]()
+
+    static func install(_ respond: @escaping (URLRequest) -> (Int, String)) {
+        lock.lock(); handler = respond; lock.unlock()
+    }
+    static func reset() { lock.lock(); handler = nil; bodies = []; headers = []; lock.unlock() }
+    static var recordedBodies: [Data] { lock.lock(); defer { lock.unlock() }; return bodies }
+    static var recordedHeaders: [[String: String]] { lock.lock(); defer { lock.unlock() }; return headers }
+
+    /// URLProtocol 层 httpBody 常被转换为流，逐段读全。
+    static func bodyData(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { buffer.deallocate() }
+        while stream.hasBytesAvailable {
+            let count = stream.read(buffer, maxLength: 4096)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let body = Self.bodyData(of: request)
+        Self.lock.lock()
+        let respond = Self.handler
+        Self.bodies.append(body)
+        Self.headers.append(request.allHTTPHeaderFields ?? [:])
+        Self.lock.unlock()
+        let (status, payload) = respond?(request) ?? (404, "{}")
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(payload.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

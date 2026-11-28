@@ -156,6 +156,9 @@ struct AlbumInfoClient: Sendable {
             return MusicAlbumYear.parse(row.text("album.publishTime"))
         case .mg:
             return nil
+        case .am:
+            let item = try await catalog.detail(CatalogItem(site: .am, kind: .album, key: key, title: ""))
+            return MusicAlbumYear.parse(item.fields["publishTime"] ?? "")
         }
     }
 }

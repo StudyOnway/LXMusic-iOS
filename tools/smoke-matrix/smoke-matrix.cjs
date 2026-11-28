@@ -528,7 +528,7 @@ async function runDeclPass({ scriptPath, online, outPath, preloadPath, consolePa
 }
 
 // ---- 运行时通道（runtime）：真实 preload 握手 + 可选联网探针 ----
-async function runRuntimePass({ scriptPath, online, probeForce, probeSource, outPath, preloadPath, consolePath, header }) {
+async function runRuntimePass({ scriptPath, online, probeForce, probeSource, probeId, probeQuality, outPath, preloadPath, consolePath, header }) {
   const { source } = fileFacts(scriptPath)
   const fileName = path.basename(scriptPath)
   const events = []
@@ -607,11 +607,11 @@ async function runRuntimePass({ scriptPath, online, probeForce, probeSource, out
   makeConsoleSink((event) => logSink.push(event))(fs.readFileSync(consolePath, 'utf8'))
   seedRandom()
   vm.runInThisContext(fs.readFileSync(preloadPath, 'utf8'), { filename: 'user-api-preload.js' })
-  globalThis.lx_setup(key, crypto.createHash('md5').update(source).digest('hex').slice(0, 12),
+  const executableScript = globalThis.lx_setup(key, crypto.createHash('md5').update(source).digest('hex').slice(0, 12),
     header.name, header.description || '', header.version || '', header.author || '', header.homepage || '', source)
   let importError = null
   try {
-    vm.runInThisContext(source, { filename: fileName })
+    vm.runInThisContext(executableScript, { filename: fileName })
   } catch (err) {
     importError = sanitize(err && err.stack ? String(err.stack).split('\n').slice(0, 4).join(' | ') : String(err), 300)
   }
@@ -651,12 +651,13 @@ async function runRuntimePass({ scriptPath, online, probeForce, probeSource, out
   if (online || probeForce) {
     const sites = acceptedSources ? Object.keys(acceptedSources) : []
     const site = probeSource || SITE_PRIORITY.find((s) => sites.includes(s)) || 'kw'
-    const id = PROBE_SONG.ids[site] || '186016'
+    const id = probeId || PROBE_SONG.ids[site] || '186016'
+    const quality = probeQuality || PROBE_QUALITY
     const musicInfo = { songmid: id, name: PROBE_SONG.name, singer: PROBE_SONG.singer, interval: PROBE_SONG.interval }
     if (site === 'kg') musicInfo.hash = id
     const probeRequestStart = httpRequests.length // 探针窗口 = 驱动点之后新增的 HTTP 条目
     globalThis.__lx_native__(key, 'request', JSON.stringify({
-      requestKey: 'smoke-probe', data: { source: site, action: 'musicUrl', info: { type: PROBE_QUALITY, musicInfo } },
+      requestKey: 'smoke-probe', data: { source: site, action: 'musicUrl', info: { type: quality, musicInfo } },
     }))
     const probeDeadline = Date.now() + PROBE_DEADLINE_MS
     let responseEvent = null
@@ -668,7 +669,7 @@ async function runRuntimePass({ scriptPath, online, probeForce, probeSource, out
     await new Promise((resolve) => nodeSetImmediate(resolve))
     const probeRequests = httpRequests.slice(probeRequestStart)
     probe = {
-      status: 'skipped', reason: null, site, quality: PROBE_QUALITY,
+      status: 'skipped', reason: null, site, quality,
       httpRequests: capLogs(probeRequests, 10).map(({ host, method, statusCode, ok, error, hops, ms }) => ({ host, method, statusCode, ok, error, hops, ms })),
       url: null, errorMessage: null,
     }
@@ -753,6 +754,8 @@ async function runMatrix(args) {
       if (online) extra.push('--online')
       if (args.flags.has('--probe-force') && pass === 'runtime') extra.push('--probe-force')
       if (args.kv['probe-source'] && pass === 'runtime') extra.push('--probe-source', args.kv['probe-source'])
+      if (args.kv['probe-id'] && pass === 'runtime') extra.push('--probe-id', args.kv['probe-id'])
+      if (args.kv['probe-quality'] && pass === 'runtime') extra.push('--probe-quality', args.kv['probe-quality'])
       const child = nodeSpawn(nodeProcess.execPath, [
         __filename, '--one', scriptPath, '--pass', pass, '--out', out,
         '--preload', preloadPath, '--console', consolePath, ...extra,
@@ -845,6 +848,7 @@ async function main() {
   const common = {
     scriptPath, online: args.flags.has('--online'), outPath, preloadPath, consolePath, header,
     probeForce: args.flags.has('--probe-force'), probeSource: args.kv['probe-source'] || null,
+    probeId: args.kv['probe-id'] || null, probeQuality: args.kv['probe-quality'] || null,
   }
   if (pass === 'decl') return runDeclPass(common)
   return runRuntimePass(common)

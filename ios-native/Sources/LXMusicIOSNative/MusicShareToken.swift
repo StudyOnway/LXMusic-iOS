@@ -8,6 +8,7 @@ private let songEncodedFieldKeys: [MusicSite: [String]] = [
     .kg: ["hash"],
     .tx: ["strMediaMid"],
     .mg: ["copyrightId", "contentId"],
+    .am: ["storefront"],
 ]
 
 /// 歌曲口令链接（FR-010 瘦身版）：`lxmusic://song?site=&key=<平台参数>`。
@@ -104,6 +105,7 @@ struct AlbumTokenLink: Hashable, Sendable {
     let key: String
     /// 专辑名：旧格式取 URL 参数；新格式由 ShareToken.extract 从口令纯文本回填（裸 URL 为空）。
     var name: String
+    var storefront: String?
 
     /// 去重指纹（FR-014：site+kind+key，与 CatalogItem.id 同构）。
     var fingerprint: String { "\(site.rawValue):album:\(key)" }
@@ -114,6 +116,7 @@ struct AlbumTokenLink: Hashable, Sendable {
         site = item.site
         key = item.key
         name = item.title
+        storefront = item.site == .am ? item.fields["storefront"] : nil
     }
 
     /// 从 URL scheme / 口令文本解析（缺 key/site 未知返回 nil，AC-018）。
@@ -131,6 +134,7 @@ struct AlbumTokenLink: Hashable, Sendable {
         self.site = site
         self.key = key
         self.name = value("name") ?? ""
+        self.storefront = site == .am ? value("storefront") : nil
     }
 
     /// 固定口令格式（SPEC FR-011 瘦身版，逐字）：专辑名只在纯文本段。
@@ -147,6 +151,9 @@ struct AlbumTokenLink: Hashable, Sendable {
             URLQueryItem(name: "site", value: site.rawValue),
             URLQueryItem(name: "key", value: key),
         ]
+        if let storefront, !storefront.isEmpty {
+            components.queryItems?.append(URLQueryItem(name: "storefront", value: storefront))
+        }
         return components.url
     }
 }

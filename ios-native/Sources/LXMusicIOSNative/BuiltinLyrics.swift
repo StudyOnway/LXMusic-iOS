@@ -33,6 +33,7 @@ struct BuiltinLyrics: Sendable {
         case .tx: try await qq(item.fields["songmid"] ?? item.key)
         case .wy: try await netease(item.key)
         case .mg: try await migu(item)
+        case .am: throw BuiltinLyricsError.noLyrics
         }
         return try Self.checkedText(text)
     }
@@ -51,7 +52,7 @@ struct BuiltinLyrics: Sendable {
         case .kg: try await kugouKrc(item.fields["hash"] ?? item.key)
         case .tx: try await qqQrc(item.fields["songmid"] ?? item.key)
         case .wy: try await neteaseYrc(item.key)
-        case .kw, .mg: throw NativeCatalogError.unsupported
+        case .kw, .mg, .am: throw NativeCatalogError.unsupported
         }
         return text
     }

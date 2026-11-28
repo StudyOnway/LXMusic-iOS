@@ -301,11 +301,17 @@ import Combine
     /// 成功携带（用户请求档→回包协商档）降档信息。取消（停用/删除/用户停止）立即中断不降档不轮换。
     /// `startingFrom` 指定起试源（停用/删除最近播放源后的接续切换，AC-007）：按池序回绕轮换；
     /// 指定源不在池中则维持池序。
-    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
         if let loadError { throw MusicScriptError(loadError) }
         var pool = enabledScripts
         if let preferred, let index = pool.firstIndex(where: { $0.id == preferred.id }) {
             pool = Array(pool[index...]) + pool[..<index]
+        }
+        // 播放会话级负缓存（FR-005/BR-003，T3）：调用侧注入的已失败（条目,音源）组合不参与本轮轮换，
+        // 全组合已失败则零请求抛出。仅注入时生效；池序与「从池首开始」既有契约（无注入路径）不变。
+        if let negativeCache {
+            pool = pool.filter { !negativeCache.hasFailed(itemID: item.id, sourceID: $0.id) }
+            if pool.isEmpty { throw MusicScriptError("本次播放已试音源均失败。") }
         }
         guard let first = pool.first else { throw MusicScriptError("尚未启用音源。") }
         var lastError: Error?
@@ -339,6 +345,7 @@ import Combine
             } catch {
                 if error is CancellationError { throw error }
                 lastError = Self.attributed(sourceName: script.name, error)
+                negativeCache?.record(itemID: item.id, sourceID: script.id) // 会话内不再重试该组合（取消不入缓存）
             }
         }
         throw lastError ?? MusicScriptError("尚未启用音源。")
@@ -367,9 +374,10 @@ import Combine
     /// 在线播放路径：直链 + 协商档（回包 data 的 type，非内容测量）+ 实际使用的启用源（供切换播报）
     /// + 同源降档信息（供降档成功提示，FR-010）。
     /// 启用池轮换受 `allowRotation`（preferences.autoSwitchSource 总控）；
-    /// `startingFrom` 接续切换起试源（停用/删除最近播放源后的播放联动，AC-007）。
-    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
-        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred, markAsUsed: markAsUsed)
+    /// `startingFrom` 接续切换起试源（停用/删除最近播放源后的播放联动，AC-007）；
+    /// `negativeCache` 播放会话级（条目,音源）失败负缓存（FR-005/BR-003，T3，调用侧注入）。
+    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred, markAsUsed: markAsUsed, negativeCache: negativeCache)
         return (try MusicScript.webURL(reply.value), reply.type, reply.source, reply.downgrade)
     }
 
@@ -402,7 +410,9 @@ struct MusicSourceFailure: LocalizedError {
     var errorDescription: String? { underlying.localizedDescription }
 }
 
-/// FR-010/FR-011 用户可见文案组装（纯函数，离线可测；MusicSession 负责接线呈现）。
+/// 用户可见文案组装（纯函数，离线可测；MusicSession 负责接线呈现）。
+/// T2/BR-002 成功换源/换站/降档静默后，`attributed` 仅由终态失败与下载失败接线；
+/// `downgrade` 文案暂无接线点，保留为纯函数（含既有文案规格测试）。
 enum MusicFallbackNotice {
     /// 降档成功提示：含源名、失败档（Y）与实际交付档（Z）；`action` 为「播放」/「下载」。
     /// 文案对照 AC-010 样例：「聆澜音源暂不提供 24bit 档，已用无损档播放」。

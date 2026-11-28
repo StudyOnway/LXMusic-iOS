@@ -27,12 +27,14 @@ private struct MusicSongActions: ViewModifier {
     func body(content: Content) -> some View {
         content
             .accessibilityFocused($focused)
+            .accessibilityAction(named: Text(MusicSongRowAction.information.title)) { panel = .songInfo(item) }
             .accessibilityAction(named: Text(MusicSongRowAction.shareSong.title)) { share() }
             .accessibilityAction(named: Text(MusicSongRowAction.addToPlaylist.title)) { panel = .add(item) }
             .accessibilityAction(named: Text(MusicSongRowAction.lyrics.title)) { showLyrics() }
             .modifier(LibraryAction(inLibrary: inLibrary, downloadTitle: downloadTitle,
                                     add: { session.download(item) }, remove: { confirmRemoval = true }))
             .contextMenu {
+                Button(MusicSongRowAction.information.title) { panel = .songInfo(item) }
                 Button("分享歌曲") { share() }
                 Button("添加到歌单") { panel = .add(item) }
                 Button("歌词") { showLyrics() }
@@ -48,6 +50,7 @@ private struct MusicSongActions: ViewModifier {
                 NavigationView {
                     Group {
                         switch panel {
+                        case .songInfo(let item): MusicSongInformationScreen(item: item)
                         case .shareFile(let url): MusicAudioFileShare(url: url)
                         case .add: AddSongToPlaylistScreen(store: library, item: item)
                         case .player: PlayerScreen(session: session, player: session.player, opensWithLyrics: true)

@@ -43,6 +43,7 @@ private actor CatalogResultsCache {
 struct NativeCatalog: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     private let transport: Transport
+    private let appleMusic: AppleMusicCatalog
     private let cache = CatalogResultsCache()
 
     private static let http: URLSession = {
@@ -55,7 +56,10 @@ struct NativeCatalog: Sendable {
     }()
     static let liveTransport: Transport = { try await http.data(for: $0) }
 
-    init(transport: @escaping Transport = liveTransport) { self.transport = transport }
+    init(transport: @escaping Transport = liveTransport, appleMusic: AppleMusicCatalog = .init()) {
+        self.transport = transport
+        self.appleMusic = appleMusic
+    }
 
     func search(_ text: String, site: MusicSite, kind: CatalogKind) async throws -> [CatalogItem] {
         try await searchPage(text, site: site, kind: kind).items
@@ -87,6 +91,11 @@ struct NativeCatalog: Sendable {
 
     func tracks(_ item: CatalogItem) async throws -> [CatalogItem] { try await tracksPage(item).items }
 
+    func detail(_ item: CatalogItem) async throws -> CatalogItem {
+        guard item.site == .am else { return item }
+        return try await appleMusic.detail(item)
+    }
+
     func tracksPage(_ item: CatalogItem, query: CatalogQuery = .init()) async throws -> CatalogPage {
         guard item.kind != .song else { throw NativeCatalogError.unsupported }
         guard !item.key.isEmpty else { throw NativeCatalogError.malformed }
@@ -101,11 +110,31 @@ struct NativeCatalog: Sendable {
         case .tx: return try await qqCategories(kind)
         case .wy: return try await neteaseCategories(kind)
         case .mg: return try await miguCategories(kind)
+        case .am:
+            // 流派项统一来自 storefront 流派目录，按 Apple 返回顺序整表取回，失败向 UI 传播（空态＋重试）。
+            // 榜单分类 = 固定三类 + 流派歌曲榜（id 供榜单请求参数映射）；歌单分类 = 全部流派。
+            var genres: [CatalogCategory] = []
+            var page = 1
+            repeat {
+                let result = try await appleMusic.genres(query: CatalogQuery(page: page, pageSize: 100))
+                genres.append(contentsOf: result.items)
+                guard result.hasMore else { break }
+                page += 1
+            } while page <= Int.max / 100
+            guard kind == .playlist else {
+                return [CatalogCategory(id: "most-played-songs", name: "热门歌曲"),
+                        CatalogCategory(id: "most-played-albums", name: "热门专辑"),
+                        CatalogCategory(id: "daily-global-top-charts", name: "每日全球")]
+                    + genres.map { CatalogCategory(id: "genre.\($0.id)", name: $0.name) }
+            }
+            return genres
         }
     }
 
     private func cachedPage(_ operation: CatalogOperation, _ site: MusicSite, _ kind: CatalogKind, query: CatalogQuery, key: String) async throws -> CatalogPage {
         guard query.page > 0, (1...100).contains(query.pageSize), query.page <= Int.max / query.pageSize else { throw NativeCatalogError.malformed }
+        // MusicKit resolves the account storefront for each request; never reuse another storefront's cache.
+        if site == .am { return try await appleMusic.page(operation, kind: kind, query: query) }
         let key = "\(site.rawValue):\(kind.rawValue):\(key):\(query.page):\(query.pageSize):\(query.category):\(query.sort)"
         if let existing = await cache.lookup(key) { return existing }
         let result = try await items(operation, site, kind, query: query)
@@ -125,6 +154,7 @@ struct NativeCatalog: Sendable {
             case .tx: Self.qqItem(row, kind)
             case .wy: Self.neteaseItem(row, kind)
             case .mg: Self.miguItem(row, kind)
+            case .am: AppleMusicCatalog.item(row, kind: kind)
             }
             guard !item.key.isEmpty, !item.title.isEmpty, seen.insert(item.key).inserted else { return nil }
             if kind == .song, let duration = item.fields["duration"], !duration.isEmpty {
@@ -145,6 +175,7 @@ struct NativeCatalog: Sendable {
         case .tx: try await qq(operation, query: query)
         case .wy: try await netease(operation, query: query)
         case .mg: try await migu(operation, query: query)
+        case .am: throw NativeCatalogError.unsupported
         }
     }
 
@@ -178,8 +209,10 @@ struct NativeCatalog: Sendable {
         let data: Data, response: URLResponse
         do {
             do { (data, response) = try await transport(request) }
-            catch let error as URLError where [.notConnectedToInternet, .networkConnectionLost].contains(error.code) {
-                // A connectivity transition can fail the first read before the new route is ready.
+            catch let error as URLError where [.notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost].contains(error.code) {
+                // Route transitions (Wi-Fi↔cellular, VPN tunnel up/down) fail the first
+                // connect-phase attempt before the new route is ready; these fail fast,
+                // so one immediate retry absorbs them without masking persistent failures.
                 try await Task.sleep(nanoseconds: 400_000_000)
                 (data, response) = try await transport(request)
             }

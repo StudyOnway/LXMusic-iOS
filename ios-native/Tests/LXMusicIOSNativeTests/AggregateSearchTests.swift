@@ -7,16 +7,16 @@ import XCTest
 @MainActor final class AggregateSearchTests: XCTestCase {
     // MARK: AC-021 站点列表六站（可见菜单与 VoiceOver 切换动作同源数据）
 
-    func testStationListCoversSixStationsWithAggregate() {
-        XCTAssertEqual(MusicStation.allCases.count, 6)
+    func testStationListIncludesAppleMusicAndAggregate() {
+        XCTAssertEqual(MusicStation.allCases.count, 7)
         // 用户 2026-11-22 指令：聚合站居六站之首并作为默认搜索站点（FR-021）。
         XCTAssertEqual(MusicStation.allCases.first, .aggregate)
         XCTAssertEqual(MusicStation.allCases.map(\.title),
-                       ["聚合", "酷我", "酷狗", "QQ 音乐", "网易云音乐", "咪咕"])
+                       ["聚合", "酷我", "酷狗", "QQ 音乐", "网易云音乐", "咪咕", "Apple Music"])
         XCTAssertEqual(MusicStation.aggregate.title, "聚合")
         // VoiceOver 命名切换动作朗读名与可见菜单同源、覆盖六站（MusicStationPicker 两通道共用）。
         XCTAssertEqual(MusicStation.allCases.map(\.switchActionTitle),
-                       ["切换到聚合", "切换到酷我", "切换到酷狗", "切换到QQ 音乐", "切换到网易云音乐", "切换到咪咕"])
+                       ["切换到聚合", "切换到酷我", "切换到酷狗", "切换到QQ 音乐", "切换到网易云音乐", "切换到咪咕", "切换到Apple Music"])
     }
 
     func testStationRawValuesKeepPersistedDefaultsCompatible() {
@@ -35,10 +35,9 @@ import XCTest
         for station in MusicStation.allCases where station != .aggregate {
             XCTAssertFalse(station.isAggregate)
         }
-        // 聚合分区固定为歌曲检索（AC-023 动作集为歌曲动作）。
-        XCTAssertEqual(AggregateSearchModel.searchKind, .song)
+        XCTAssertEqual(AggregateSearchModel.searchKinds, [.song, .album, .artist])
         // 浏览面（主页货架/榜单/歌单分类）按 MusicSite 适配且保持五站——聚合无法进入浏览面（AC-024）。
-        XCTAssertEqual(MusicSite.allCases.map(\.rawValue), ["kw", "kg", "tx", "wy", "mg"])
+        XCTAssertEqual(MusicSite.allCases.map(\.rawValue), ["kw", "kg", "tx", "wy", "mg", "am"])
         XCTAssertNil(MusicSite(rawValue: MusicStation.aggregate.rawValue))
     }
 
@@ -86,7 +85,7 @@ import XCTest
         }
         // 首屏汇总公告：四分区有结果 + QQ 失败（AC-022 文案风格与单站一致）。
         XCTAssertEqual(model.outcomeAnnouncement(),
-                       "找到 4 个结果，QQ 音乐分区加载失败，可单独重试")
+                       "找到 5 个结果，QQ 音乐分区加载失败，可单独重试")
     }
 
     // MARK: AC-022 单分区单独重试
@@ -178,7 +177,9 @@ import XCTest
     func testAggregateSongRowsShareSingleStationActionSet() {
         // 点按=播放（resolveAndPlay 既有链路）；以下四项同时进入长按 context menu 与 a11y 动作。
         // 「歌词」=播放该歌曲并打开播放页歌词覆盖层（T12：单站/聚合同一分发）。
-        XCTAssertEqual(MusicSongRowAction.allCases, [.download, .lyrics, .addToPlaylist, .shareSong])
+        XCTAssertEqual(MusicSongRowAction.allCases, [.download, .lyrics, .addToPlaylist, .shareSong, .information])
+        XCTAssertEqual(MusicSongRowAction.information.title, "歌曲信息")
+        XCTAssertEqual(MusicSongRowAction.information.systemImage, "info.circle")
         XCTAssertEqual(MusicSongRowAction.download.title, DownloadCopyMap.pairs["下载歌曲"] ?? "添加到资料库")
         XCTAssertEqual(MusicSongRowAction.lyrics.title, "歌词")
         XCTAssertEqual(MusicSongRowAction.addToPlaylist.title, "添加到歌单")
@@ -195,7 +196,86 @@ import XCTest
         // 可见文案仍为「重试本页」；VoiceOver 朗读名 = 重试 + 站点名 + 结果。
         XCTAssertEqual(AggregatePartitionA11y.retryTitle(.tx), "重试QQ 音乐结果")
         XCTAssertEqual(MusicSite.allCases.map { AggregatePartitionA11y.retryTitle($0) },
-                       ["重试酷我结果", "重试酷狗结果", "重试QQ 音乐结果", "重试网易云音乐结果", "重试咪咕结果"])
+                       ["重试酷我结果", "重试酷狗结果", "重试QQ 音乐结果", "重试网易云音乐结果", "重试咪咕结果", "重试Apple Music结果"])
+    }
+
+    func testMergedResultsRemainStableAndDuplicatesDoNotStopPagination() async {
+        let model = AggregateSearchModel(sites: [.kw, .tx])
+        model.reset(for: "song:test")
+        await model.loadAll { site, _ in
+            let title = site == .kw ? "Song" : "Another"
+            return CatalogPage(items: [CatalogItem(site: site, kind: .song, key: "1", title: title, subtitle: "Singer")],
+                               total: nil, hasMore: true)
+        }
+        XCTAssertEqual(model.items.map(\.title), ["Song", "Another"])
+        await model.loadAll { site, page in
+            XCTAssertEqual(page, 2)
+            let title = site == .kw ? "New" : " SONG "
+            return CatalogPage(items: [CatalogItem(site: site, kind: .song, key: "2", title: title, subtitle: "singer")],
+                               total: nil, hasMore: true)
+        }
+        XCTAssertEqual(model.items.map(\.title), ["Song", "Another", "New"])
+        XCTAssertEqual(model.partition(.tx)?.pager.nextPage, 3)
+        XCTAssertNil(model.partition(.tx)?.pager.failure)
+        XCTAssertEqual(model.outcomeAnnouncement(), "找到 3 个结果")
+        await model.load(sites: [.tx]) { site, page in
+            XCTAssertEqual(page, 3)
+            return CatalogPage(items: [CatalogItem(site: site, kind: .song, key: "3", title: "Song (Live)", subtitle: "Singer")],
+                               total: nil, hasMore: false)
+        }
+        XCTAssertEqual(model.items.map(\.title), ["Song", "Another", "New", "Song (Live)"])
+    }
+
+    func testKindResetClearsDeduplicationAndCompletedEmptyPagesAreNotPending() async {
+        let model = AggregateSearchModel(sites: [.kw, .tx])
+        for kind in AggregateSearchModel.searchKinds {
+            model.reset(for: "test", kind: kind)
+            XCTAssertEqual(model.kind, kind)
+            XCTAssertTrue(model.items.isEmpty)
+            await model.loadAll { site, _ in
+                CatalogPage(items: [CatalogItem(site: site, kind: kind, key: "1", title: "Name", subtitle: "Singer")],
+                            total: 1, hasMore: false)
+            }
+            XCTAssertEqual(model.items.count, kind == .artist ? 2 : 1)
+            XCTAssertEqual(model.items.first?.kind, kind)
+        }
+        model.reset(for: "empty")
+        await model.loadAll { _, _ in CatalogPage(items: [], total: 0, hasMore: false) }
+        XCTAssertTrue(model.pendingSites().isEmpty)
+        XCTAssertTrue(model.nextSites.isEmpty)
+    }
+
+    func testOldRequestCannotMergeAfterKindResetEvenWhenQueryKeyRepeats() async {
+        let model = AggregateSearchModel(sites: [.kw])
+        let gate = SearchResponseGate()
+        model.reset(for: "test", kind: .song)
+        let old = Task { await model.loadAll { _, _ in await gate.fetch() } }
+        while !(await gate.started) { await Task.yield() }
+        model.reset(for: "test", kind: .album)
+        await model.loadAll { site, _ in
+            CatalogPage(items: [CatalogItem(site: site, kind: .album, key: "new", title: "Album")], total: 1, hasMore: false)
+        }
+        await gate.resolve()
+        await old.value
+        XCTAssertEqual(model.items.map(\.key), ["new"])
+        XCTAssertEqual(model.kind, .album)
+        XCTAssertFalse(model.busy)
+    }
+}
+
+private actor SearchResponseGate {
+    private(set) var started = false
+    private var continuation: CheckedContinuation<CatalogPage, Never>?
+
+    func fetch() async -> CatalogPage {
+        started = true
+        return await withCheckedContinuation { continuation = $0 }
+    }
+
+    func resolve() {
+        continuation?.resume(returning: CatalogPage(items: [CatalogItem(site: .kw, kind: .song, key: "old", title: "Old")],
+                                                  total: 1, hasMore: false))
+        continuation = nil
     }
 }
 

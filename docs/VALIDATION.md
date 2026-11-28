@@ -137,3 +137,130 @@ Linux 执行数不包含 UIKit/AVFoundation 条件分支；Apple 测试源码通
 | 设备覆盖更新 | 2026-11-27 13:15:00（UTC+08:00）安装服务返回成功；回读确认应用存在、设备开发者模式开启、描述文件有效，源码清单和安装包哈希一致 |
 
 本次崩溃原因有实际设备日志支持。更新后，用户反馈“可以了”，确认本次时长控件修复可用，作为人工复测记录；未据此推断 VoiceOver 专项或 Combine 测试包已经执行。Linux 测试及 Apple 类型检查不替代这些专项验收。原始崩溃日志仅在 Git 忽略目录保存，不进入公开仓库。
+
+## 2026-11-27 Apple Music 目录与统一搜索（未发布）
+
+新增官方 MusicKit 目录适配，覆盖歌曲／专辑／艺人搜索、歌曲榜、热门公开歌单、曲目分页和详情。系统授权只由明确按钮触发；未授权、配置失败与空结果保持区分。歌曲资料仅映射白名单元数据，不提供订阅播放、预览播放或私人资料库访问。
+
+聚合与单站共用三类结果、历史与详情导航。聚合结果按批次稳定追加；规范化大小写、全角和空白后按标题＋艺人合并歌曲与专辑，保留版本／标点／内容分级差异，未知艺人和跨站同名艺人不强行合并。各站分页与失败重试独立。现有历史显示与记录偏好继续有效，未删除或迁移用户历史。
+
+所有歌曲列表共用“歌曲信息”动作，以参数显示资料；有对应 ID 时可进入专辑和艺人。Apple 项目在详情、曲目、艺人导航及分享中保留 storefront。
+
+| 检查 | 结果 |
+| --- | --- |
+| 完整 `swift test` | 589 项：577 通过、12 项联网测试跳过，0 失败 |
+| Apple 目录专测 | 12 项，包含三类搜索、关系分页、过滤视频、保存地区、恢复游标、非法链接、授权及异常 |
+| 聚合／身份／历史定向检查 | 40 项通过，包含跨页去重、版本保留、分类切换、迟到结果隔离及共享历史 |
+| iOS Release | 最终源码 `xtool dev build -c release` 成功，57.40 秒；生成未签名 arm64 `.app` |
+| 差异及敏感内容检查 | `git diff --check` 通过；源码、文档和测试未包含用户提供的访问密钥；本地脱敏脚本与内部记录受 Git 忽略 |
+
+Apple Music 真实 Bundle ID 的服务启用状态、设备授权弹窗和在线目录结果尚未验收；主机夹具及编译成功不能替代这些检查。没有执行签名安装、发布或真实付费解析。保守去重可能保留资料不一致的同曲结果。MusicKit 配置见 [APPLE-MUSIC.md](APPLE-MUSIC.md)，聆澜及 ikun 的证据与限制见 [SOURCE-COMPATIBILITY.md](SOURCE-COMPATIBILITY.md)。
+
+### 同日设备覆盖安装
+
+用户随后要求安装到设备。2026-11-27 13:53:33（UTC+08:00），同一 iPhone 的安装服务返回 `InstallComplete` 和 `Installation succeed`；13:53:53 独立回读确认应用存在、版本 1.0.0（7）、开发者模式开启、描述文件有效，192 个源码／测试文件的清单与打包时一致。安装前对最新源码执行增量 Release 构建，6.30 秒成功，并验证签名及设备描述文件匹配。
+
+本次覆盖安装包含 Apple Music 目录与统一搜索改动，没有卸载或主动清理应用数据；未检查资料库内容、启动应用或执行实际播放及 MusicKit 在线验收。签名包 SHA-256 为 `280ae22f9fbfb89e0e64b9e95ba21d7c0f5b0f7f5a57c1616de5adca48c429fb`。安装包、签名材料和设备回执只保存在 Git 忽略目录；未提交或发布。
+
+### 同日 Apple Music 全部失败的设备证据与修复边界
+
+用户随后报告 Apple Music 所有数据无法取得。16:11:24（UTC+08:00）及随后用户重试的本应用 MusicKit 日志显示：令牌服务返回 HTTP 404、`Client not found`，说明实际签名标识 `XTL-0812503D.com.snowfall.music` 尚未被注册为有效 MusicKit 客户端。失败发生在目录请求取得令牌之前；此前测试、签名和安装通过不代表线上目录已经可用。
+
+已修正地区读取及目录传输的错误分类：保留 MusicKit 令牌、开发者配置、账户登录、隐私确认、权限和网络错误，避免把令牌失败统一描述为普通站点暂时不可用。令牌的 `.unknown` 不推断为某一种具体配置问题；本次后台注册问题由设备日志单独证明。
+
+| 检查 | 结果 |
+| --- | --- |
+| Apple 目录定向测试 | 14 项通过，0 失败；含凭据错误从地区与传输两入口传播、取消及离线状态 |
+| iOS Release / Debug | 编译成功，分别 50.85 / 28.52 秒 |
+| Apple 条件测试源码 | `AppleMusicCatalogTests.swift` 共15项测试源码类型检查通过，含7种MusicKit令牌错误映射；未执行 Apple 测试包 |
+| MusicKit 后台启用 | 未完成；桌面工具在重连前后均返回 `CUA_TURN_NOT_ACTIVE`。已核对的公开 App Store Connect CapabilityType 没有 MusicKit App Service，未调用推测的写接口 |
+
+错误分类修复并不解除 MusicKit 的后台注册前提。线上可用性仍为未通过，后续必须为实际签名标识启用服务并观察真机目录成功响应。设备更新与后台配置分别记录，未将提示改动宣称为服务恢复。
+
+本轮错误分类 Release 包已签名，但两次设备安装只返回上传完成，没有返回 `InstallComplete`；第二次等待60秒后超时，因此本轮更新安装结果不确定。设备仍可回读到同版本应用，但由于版本号相同，这不能证明新包已经落地。未卸载应用或清理数据。
+
+### 同日 MusicKit 服务注册与真机在线验收
+
+修复包安装回执已确认：16:35:58（UTC+08:00）`pymobiledevice3 apps install` 返回 `InstallComplete` / `Installation succeed`（退出码 0），错误分类客户端落地设备。
+
+后台注册经门户人工完成：由于 App Store Connect API `CapabilityType` 枚举（官方 capabilitytype.json 数据端点，当日核验）不含 MusicKit，API 无启用路径。邀请 `3502408704@qq.com` 为 Admin（ASC API `POST /v1/userInvitations`，`PATCH /v1/users/{id}` 补开 `provisioningAllowed` 并回读确认为 true）后，由该管理员在门户 Identifiers 为 `XTL-0812503D.com.snowfall.music` 勾选 MusicKit 并保存。
+
+真机日志（`artifacts/apple-music-token-fix/musickit-acceptance.log`，仅应用进程）验证注册传播与恢复：
+
+| 时间（UTC+08:00） | 事件 |
+| --- | --- |
+| 17:47:58–17:52:13 | 启用后约 2–10 分钟内重试仍 404 `Client not found`（16 次，属注册传播期） |
+| 18:00:47 | 新进程启动，MusicKit 令牌缓存更新成功（`new MusicKit tokens`），此后零失败 |
+| 18:00 后 | 目录数据在设备上可读；用户确认搜索与榜单返回真实内容 |
+
+未授权个性化令牌时 MusicKit 自动降级为仅开发者令牌请求公开目录，符合本应用只读公开元数据的设计。日志文件在 Git 忽略目录内，未提交。
+
+## 2026-11-27 ikun CeruMusic v1 脚本兼容
+
+对照用户提供的 CeruMusic v27 脚本、CeruMusic v1 宿主文档及 KunYin 客户端源码，新增单文件 Ceru v1 加载桥。局部 `module.exports` 在脚本完成后转换为现有 LX 取链能力；Promise/回调请求与更新通知复用已有通道。LX 与 Ceru 初始化现在接纳明确声明的 `am`，未声明时不添加能力。没有内置供应商密钥、取链接口或 Apple 媒体解密流程。
+
+| 检查 | 结果 |
+| --- | --- |
+| 定向测试 | 57 项通过，0 失败：脚本存储/协商、preload、冒烟工具 |
+| 完整 `swift test` | 613 项：601 通过、12 项联网用例跳过、0 失败 |
+| 新增契约检查 | Ceru 导出、Promise 与回调请求、更新事件、业务/网络错误、未声明操作阻止、非字符串 URL 拒绝、加载失败不提前初始化，以及 Apple ID/地区/音质传递 |
+| LX 兼容回归 | 官方 2.0.0 事件快照不变；扩展音质、编码/zlib、重定向信封和计时器资源限制用例通过 |
+| 原始 Ceru 脚本在线 Node 冒烟 | 未修改脚本；初始化成功，接纳四个平台；酷我 `128k` 返回音频 URL，未读取音频 |
+| KunYin Apple 接口样本 | 按客户端 `/app/getUrl` 参数请求一首 Apple 台湾目录歌曲，HTTP 200、业务 500、“Apple Music 内容不存在”；未取得播放地址 |
+| iOS Release | `xtool dev build -c release` 成功，5.04 秒；打包 preload 与源码 SHA-256 一致 |
+| 差异与凭据检查 | `git diff --check` 通过；源码、测试、工具及文档未含用户密钥；第三方脚本和本地结果受 Git 忽略 |
+
+Node 桥测试不等于真机 JavaScriptCore 执行或出声验收；本轮未安装设备、签名发布或运行 Apple 加密媒体流程。支持范围为此次脚本需要的 Ceru v1 取链契约，不包含 Ceru v2/v3 包格式或 v1 全部可选 API。当前两份 ikun v27 都未声明 `am`；Apple 合成响应测试及客户端能力接纳不能替代线上播放成功。具体接口差异见 [音源兼容性](SOURCE-COMPATIBILITY.md)。
+
+## 2026-11-27 TestFlight 1.0.0（8）发布
+
+用户要求发布当前版本，并用第 7 版之后的全部更新替换旧测试说明。已确认线上前一构建为 1.0.0（7），将构建号递增为 8，包含当前已跟踪及新增源码，使用现有 App Store 分发配置签名上传。
+
+| 检查 | 结果 |
+| --- | --- |
+| 发布前主机测试 | 613 项：601 通过、12 项联网测试跳过、0 失败 |
+| Release 与签名 | 构建成功，5.97 秒；IPA 结构、签名、描述文件、资源封印及 SDK 元数据校验通过 |
+| Apple 处理 | 上传完成，处理状态 `VALID`，无错误或警告 |
+| 外部测试 | 2026-11-27 20:57:23（UTC+08:00）独立回读为 `IN_BETA_TESTING`，已加入原“外部测试”群组，自动通知开启 |
+| 测试说明 | 简体中文 2,005 字、22 项改动；应用“测试信息”与第 8 版“测试内容”均完整替换并回读逐字一致，未拼接第 5/7 版旧日志 |
+| 包与源码一致性 | 199 个源码、测试及构建配置文件与验证快照一致；IPA SHA-256 与上传清单一致 |
+
+完整新文本见 [1.0.0（8）更新说明](RELEASE-NOTES-1.0.0-8.md)。发布包 SHA-256 为 `81825203d6b26827637151e5c6311e07e9acbb5c586f6fb1c4ecd971edc013c7`。签名材料、IPA 和 API 回执保留在 Git 忽略目录；没有执行 Git 提交或推送。
+
+本轮完成 TestFlight 外部发布及元数据核验，未追加安装后的真机听感、VoiceOver 或后台播放验收。测试说明已列明 Apple 目录与音源播放、下载队列和静音处理的实际范围。
+
+## 2026-11-28 ikun 脚本解析 Apple Music 适配
+
+按用户当次指令与结构化问卷（SPEC 见 `spec-interview/am-script-resolve/`），运行时为未声明 `am` 的已导入脚本注入 am 取链能力（`musicUrl`，固定 `320k/flac/hires` 三档）：preload `handleInit` 交集后注入，已声明 `am` 的脚本保持其声明交集，`git`/`qs` 等其他未声明源不注入；Swift 运行时零改动。客户端不解密任何 DRM 媒体；脚本回包仅取 URL 字符串（守门断言防回退）。
+
+| 检查 | 结果 |
+| --- | --- |
+| TDD 接纳层 | RED→GREEN：未声明 am 的 LX/Ceru 新夹具用例先失败后通过；已声明 am 回归（`['flac']`）与基线快照不变 |
+| am 协商/降档/双入口 | MusicScriptStoreTests 新增 10 个 am 用例，48 项 0 失败：请求封包恰 `{source,action,info:{type,musicInfo}}`、ID 落 `songmid`、三档内首试档＋固定链降档（flac24bit→flac、master→hires、128k→320k、穷尽即抛）、播放与下载同一 resolve 链同一直链 |
+| am 失败路径 | 后端 500 走链穷尽→轮换下一启用源→「源名：原因」归因；未声明 am 的 Ceru 形态 am 请求在包装层触网前拒绝（网络桩零 request 事件） |
+| 无解密/密钥守门 | `ios-native/Sources` 词边界零命中；preload 源文本守门断言（keyEndpoint/ekey/skd/fairplay/temari/adamId/decrypt）；全仓唯一 CCCrypt 为加密用途（歌词/脚本引擎既有路径） |
+| UserApiPreloadJSTests | 11 项 0 失败 |
+| 完整 `swift test` | 624 项执行：612 通过、12 项 opt-in 联网用例跳过、0 失败 |
+| iOS Release `xtool dev build -c release` | 成功（43.05 秒，arm64 .app）；仅 2 条既有警告；暂存 preload 与源码一致，am 接入已入包 |
+| 在线冒烟（真实脚本 `/music/url source=am`） | 两次探针均达后端：cn《晴天》`535824738`（320k）与《稻香》`1624001324`（flac）→ HTTP 200、业务 500「Apple Music 内容不存在」，响应体仅 `{code,message}`、无 `url/kind/ekey/keyEndpoint`；真实 preload 握手接纳 `kw/kg/tx/wy/am`（am 恰为注入能力），请求正确转发、错误按脚本文案归因。密钥未入仓库 |
+| 真机出声验收 | build 8 已装真机（iPhone17,4/iOS 27.3）；用户回报：am 播放未出声，应用直接进入既有自动换源流程，与在线冒烟预测一致（attested）；用户确认自动换源可接受 |
+
+边界：两次在线探针未取得成功 URL 样本——后端 Apple 内容解析当前对该卡不可得（与 KunYin 客户端同期表现一致），属服务端状态而非适配缺陷；后端持续拒绝时按既有归因呈现。真机 JavaScriptCore 执行与出声验收只能由设备运行确认。策略变更与边界详见 [音源兼容性](SOURCE-COMPATIBILITY.md) 第四轮小节。
+
+## 2026-11-28 跨站匹配强化＋静默换源
+
+按用户当次指令与结构化问卷（SPEC 见 `spec-interview/am-crosssite-play/`），统一强化全部站点的自动换源：匹配器版本感知（剥括注＋Live/Remix 类别守卫＋时长 ±3 秒＋歌手拆分规范化）、跨站查询词同口径优化、成功换源/换站/降档零播报（含 VoiceOver）、播放会话级（条目,音源）失败负缓存；换站算法核心提取为 `MusicCrossSiteSwitcher`（Linux 可测）并补齐 switchSource 端到端测试。换源顺序（本源池穷尽→按站序跨站）保持既有行为。
+
+| 检查 | 结果 |
+| --- | --- |
+| 匹配器（TDD） | RED 12 处→GREEN：MusicSourceMatcherTests 21/0（剥括注匹配、类别守卫、时长守卫、歌手拆分、既有语义保持） |
+| 查询词＋静默 | MusicSourceMatcherTests 26/0（searchQuery 无括注）；Sources 内成功播报字符串/调用零命中；终态报错三处原样 |
+| 负缓存 | MusicSourceNegativeCacheTests＋MusicScriptStoreTests 52/0：已失败组合零请求、全组合失败零请求抛终态、显式新播放重置、既有池序契约不变 |
+| 端到端 | MusicCrossSiteSwitcherTests 4/4：am 池穷尽→按站序→剥括注命中→静默出声→队列替换；穷尽恰一次终态（逐字节）；负缓存请求计数 |
+| 全量 `swift test` | 653 项执行：641 通过、12 项 opt-in 联网用例跳过、0 失败 |
+| iOS Release `xtool dev build -c release` | 成功（84.85 秒）；MusicSession 新接线与新组件 Darwin 类型检查通过；仅存量弃用警告 |
+| 缺陷修复（真机验收触发） | ①时长守卫误杀：±3s 绝对容差否决儿歌各站 9–22s 剪辑差（am《鲨鱼一家》122s vs QQ 100/103/113s）→ 同歌手候选按时长 10% 缩放，异歌手保持严口径；②站点暂时不可用：连接期瞬时速败码（cannotFindHost/DNS/拒绝连接）零重试即终态 → 纳入 400ms 单次补试（存量口径＋设备网络路径触发，五站端点实测健康，非本轮回归）；均以真实形态夹具钉住 |
+| 全量 `swift test`（修复后） | 660 项执行：648 通过、12 项 opt-in 联网用例跳过、0 失败 |
+| 真机验收（修复后重装） | 待用户执行 |
+
+边界：MusicSession 为 UIKit 门控，Linux 下运行时静默断言由组件层端到端＋接线审读＋Release 编译覆盖，真机为最终行为门；裸后缀（无括号「歌名 Live」）不参与版本类别守卫（从简口径）；负缓存不落盘，重启清零。行为说明见 [播放过渡](PLAYBACK-TRANSITIONS.md)。

@@ -51,6 +51,39 @@ final class CatalogFixtureTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(count, 3)
     }
 
+    /// 路径切换（Wi-Fi↔蜂窝、VPN 隧道重建）会让连接期首跳失败：DNS 解析与主机连接
+    /// 的瞬时码与断网码同属一族，第二次尝试即恢复；失败仍如实上抛，不吞错。
+    func testConnectPhaseTransientErrorsRecoverOnSecondAttempt() async throws {
+        for code in [URLError.Code.cannotFindHost, .dnsLookupFailed, .cannotConnectToHost] {
+            let requests = RequestCount()
+            let catalog = NativeCatalog { request in
+                if await requests.next() == 1 { throw URLError(code) }
+                return (Data(#"{"child":[{"source":"1","sourceid":"101","name":"Top"}]}"#.utf8),
+                        HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let boards = try await catalog.collections(.kw, kind: .board)
+            XCTAssertEqual(boards.map(\.title), ["Top"], "\(code): 一次瞬时连接失败后应恢复")
+            let count = await requests.count
+            XCTAssertEqual(count, 2, "\(code): 恰好一次恢复尝试")
+        }
+    }
+
+    /// 超时已消耗整个请求预算（15s），确定性慢或不可达重试只会倍增等待；
+    /// TLS/参数类错误非瞬时。这些保持单次尝试、直接以「站点暂时不可用」上抛。
+    func testTimeoutAndDeterministicTransportErrorsDoNotRetry() async throws {
+        for code in [URLError.Code.timedOut, .secureConnectionFailed, .badURL] {
+            let requests = RequestCount()
+            let catalog = NativeCatalog { _ in
+                _ = await requests.next()
+                throw URLError(code)
+            }
+            do { _ = try await catalog.collections(.kw, kind: .board); XCTFail("Expected transport error") }
+            catch { XCTAssertEqual(error as? NativeCatalogError, .unavailable) }
+            let count = await requests.count
+            XCTAssertEqual(count, 1)
+        }
+    }
+
     func testCatalogStopsAfterOneRecoveryAttemptAndDoesNotCacheFailure() async throws {
         let requests = RequestCount()
         let catalog = NativeCatalog { request in

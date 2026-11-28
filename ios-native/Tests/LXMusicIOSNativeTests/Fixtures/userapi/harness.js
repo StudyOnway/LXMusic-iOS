@@ -3,13 +3,14 @@
 // 记录 script→host 的全部 nativeCall 事件与 log（基线快照对照 BR-007、超集能力断言）。
 // 桥语义与 LXUserApiEngine.mm 对齐：str2b64=UTF-8 Base64、b642buf=JSON 有符号字节数组、
 // str2md5=URL 解码后 UTF-8 MD5、zlib=node zlib（Uint8Array 结果）、失败返回 null。
-// 用法：node harness.js <preload.js> <console.js> <script.js> <out.json>
+// 用法：node harness.js <preload.js> <console.js> <script.js> <out.json> [scenario.json]
 const fs = require('fs')
 const vm = require('vm')
 const zlib = require('zlib')
 const crypto = require('crypto')
 
-const [preloadPath, consolePath, scriptPath, outPath] = process.argv.slice(2)
+const [preloadPath, consolePath, scriptPath, outPath, scenarioPath] = process.argv.slice(2)
+const scenario = scenarioPath ? JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) : null
 const key = 'harness-key'
 const events = []
 const nodeSetTimeout = setTimeout
@@ -68,17 +69,19 @@ console.stdout = (level, msg) => {
 const preloadSource = fs.readFileSync(preloadPath, 'utf8')
 const scriptSource = fs.readFileSync(scriptPath, 'utf8')
 vm.runInThisContext(preloadSource, { filename: 'user-api-preload.js' })
-globalThis.lx_setup(key, 'fixture-id', '基线音源', 'T1 fixture', '1.0.0', 'LXMusic-iOS', 'https://fixture.example', scriptSource)
-vm.runInThisContext(scriptSource, { filename: scriptPath })
+const executableScript = globalThis.lx_setup(key, 'fixture-id', '基线音源', 'T1 fixture', '1.0.0', 'LXMusic-iOS', 'https://fixture.example', scriptSource)
+let scriptError
+try { vm.runInThisContext(executableScript, { filename: scriptPath }) }
+catch (error) { scriptError = error.message }
 
 // 宿主角色（第二段）：按 MusicScriptSession 信封向脚本发 musicUrl / lyric 请求，
 // 脚本经 lx.request 回查时由 drive() 应答，形成完整事件链。
-globalThis.__lx_native__(key, 'request', JSON.stringify({
+const requests = scriptError ? [] : scenario ? scenario.requests : [{
   requestKey: 'host-music', data: { source: 'kw', action: 'musicUrl', info: { type: '320k', musicInfo: { songmid: '632', name: 'Title', singer: 'Artist' } } },
-}))
-globalThis.__lx_native__(key, 'request', JSON.stringify({
+}, {
   requestKey: 'host-lyric', data: { source: 'kw', action: 'lyric', info: { type: 'music', musicInfo: { songmid: '632', name: 'Title' } } },
-}))
+}]
+for (const request of requests) globalThis.__lx_native__(key, 'request', JSON.stringify(request))
 
 // 宿主角色：对脚本发起的每个 lx.request 回一个确定性 200 响应（引擎 httpReply 信封同构）。
 const answered = new Set()
@@ -91,10 +94,11 @@ async function drive() {
       if (event.action === 'request' && event.data && !answered.has(event.data.requestKey)) {
         answered.add(event.data.requestKey)
         pending.push(event.data.requestKey)
+        const mock = scenario && scenario.http && scenario.http[event.data.url]
         globalThis.__lx_native__(key, 'response', JSON.stringify({
           requestKey: event.data.requestKey,
-          response: { statusCode: 200, statusMessage: 'OK', headers: { 'content-type': 'application/json' }, body: { ok: true }, url: event.data.url, ok: true },
-          error: null,
+          response: mock && mock.response || { statusCode: 200, statusMessage: 'OK', headers: { 'content-type': 'application/json' }, body: { ok: true }, url: event.data.url, ok: true },
+          error: mock && mock.error || null,
         }))
       }
     }
@@ -104,7 +108,7 @@ async function drive() {
 }
 
 drive().then(() => {
-  fs.writeFileSync(outPath, JSON.stringify({ events, timerMetrics: { ...timerMetrics, active: timers.size } }))
+  fs.writeFileSync(outPath, JSON.stringify({ events, scriptError, timerMetrics: { ...timerMetrics, active: timers.size } }))
 }).catch((err) => {
   fs.writeFileSync(outPath, JSON.stringify({ error: String(err && err.stack ? err.stack : err) }))
   process.exit(1)

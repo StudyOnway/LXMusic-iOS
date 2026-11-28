@@ -21,7 +21,7 @@ private final class MusicRemoteCommands {
 
 enum MusicPanel: Identifiable {
     case scripts, settings, downloads, add(CatalogItem), playlists, album(CatalogItem)
-    case fileImport(URL), shareFile(URL)
+    case fileImport(URL), shareFile(URL), songInfo(CatalogItem)
     /// 播放页（T12）：showLyrics=打开即呈现歌词覆盖层（结果行「歌词」动作入口）；
     /// 覆盖层开关状态仍由播放页持有（LyricsVisibilityBridge），此处只传打开意图。
     case player(showLyrics: Bool)
@@ -30,6 +30,7 @@ enum MusicPanel: Identifiable {
     var id: String {
         switch self {
         case .shareFile(let url): "share-file:\(url.lastPathComponent)"
+        case .songInfo(let item): "song-info:\(item.id)"
         case .scripts: "scripts"
         case .fileImport(let url): "file-import:\(url.standardizedFileURL.absoluteString)"
         case .settings: "settings"
@@ -73,6 +74,9 @@ final class MusicSession: ObservableObject {
     private var playTask: Task<Void, Never>?
     private var playbackRequested = false
     private let urlCache = MusicURLCache()
+    /// 播放会话级（条目,音源）失败负缓存（FR-005/BR-003）：内存态、不落盘；
+    /// 一次播放链路（含换站与恢复路径）内已失败组合不再重复请求；显式新播放重置。
+    private let sourceFailures = MusicSourceNegativeCache()
     private var cacheSourceIDs: [UUID] {
         preferences.autoSwitchSource ? scripts.enabledIDs : Array(scripts.enabledIDs.prefix(1))
     }
@@ -114,10 +118,6 @@ final class MusicSession: ObservableObject {
                 .appendingPathComponent("Covers", isDirectory: true),
             resolve: { [scripts] item, quality in
                 let resolved = try await scripts.musicURLInfo(for: item, quality: quality, allowRotation: false)
-                if let (from, to) = resolved.downgrade {
-                    await SystemAccessibilityAnnouncer().announce(
-                        MusicFallbackNotice.downgrade(sourceName: resolved.source.name, from: from, to: to, action: "下载"))
-                }
                 return (resolved.url, resolved.type)
             },
             quality: { [preferences] in preferences.downloadQuality },
@@ -422,6 +422,7 @@ final class MusicSession: ObservableObject {
 
     func play(_ item: CatalogItem, in items: [CatalogItem]) {
         recovery = MusicPlaybackRecovery()
+        sourceFailures.reset() // 新的一次 play：负缓存仅会话内（BR-003）
         interruptedPlayback = nil
         if playing?.id != item.id { resumePosition = nil; player.pendingSeek = nil }
         play(item, in: items, allowSourceSwitch: true)
@@ -486,23 +487,16 @@ final class MusicSession: ObservableObject {
             return MusicPlaybackResource(url: cached.url, quality: cached.type, sourceID: cached.sourceID)
         }
         let resolved = try await scripts.musicURLInfo(for: item, quality: quality,
-            allowRotation: preferences.autoSwitchSource, startingFrom: startFrom, markAsUsed: false)
+            allowRotation: preferences.autoSwitchSource, startingFrom: startFrom, markAsUsed: false,
+            negativeCache: sourceFailures)
         try Task.checkCancellation()
         urlCache.store(url: resolved.url, item: item, quality: quality, type: resolved.type,
                        sourceID: resolved.source.id, sourceIDs: sourceIDs)
-        var notices: [String] = []
-        if let (from, to) = resolved.downgrade {
-            notices.append(MusicFallbackNotice.downgrade(sourceName: resolved.source.name, from: from, to: to, action: "播放"))
-        }
-        if startFrom != nil || scripts.enabledScripts.first?.id != resolved.source.id {
-            notices.append("已切换音源：\(resolved.source.name)")
-        }
-        return MusicPlaybackResource(url: resolved.url, quality: resolved.type, sourceID: resolved.source.id, notices: notices)
+        return MusicPlaybackResource(url: resolved.url, quality: resolved.type, sourceID: resolved.source.id)
     }
 
     private func use(_ resource: MusicPlaybackResource, for item: CatalogItem) {
         if let id = resource.sourceID { scripts.markUsed(id) }
-        for notice in resource.notices { SystemAccessibilityAnnouncer().announce(notice) }
         landPlayback(item, url: resource.url, audioType: resource.quality)
     }
 
@@ -536,13 +530,13 @@ final class MusicSession: ObservableObject {
         guard canTransition(to: id), let item = transition.target, let resource = transition.resource else { return }
         transition.cancel()
         recovery = MusicPlaybackRecovery()
+        sourceFailures.reset() // 自动切歌落地即新的一次播放
         playing = item
         playingQuality = resource.quality
         requestedQuality = preferences.playbackQuality
         playingLocalURL = resource.url.isFileURL ? resource.url : nil
         resumePosition = nil
         if let sourceID = resource.sourceID { scripts.markUsed(sourceID) }
-        for notice in resource.notices { SystemAccessibilityAnnouncer().announce(notice) }
         saveResume(position: player.position)
         updateSystemPlayer(player.state, player.position, force: true)
     }
@@ -605,7 +599,7 @@ final class MusicSession: ObservableObject {
     }
 
     /// 停用/删除使用中源的播放联动（AC-007）：正在播放（含载入中）时，有接续源则清当前曲缓存直链
-    /// （旧源直链不再复用）、从接续源起重解析继续播当前曲目（播报由 resolveAndPlay 落地时给出）；
+    /// （旧源直链不再复用）、从接续源起重解析继续播当前曲目（成功换源静默，T2/BR-002）；
     /// 无接续源（唯一启用源被停用/删除）则停止播放并播报。暂停/空闲态不联动，下次播放自然走新池序；
     /// 本地文件播放不依赖脚本源，不联动。
     private func handleActiveSourceRemoved(_ replacement: MusicScript?) {
@@ -630,42 +624,38 @@ final class MusicSession: ObservableObject {
         play(item, in: activeQueue, allowSourceSwitch: true, startFrom: replacement)
     }
 
-    /// 自动换源：启用池内轮换穷尽后，按站点顺序在其余内置站点搜索同名歌曲重试；
-    /// 用户取消立即退出不换源；全部失败时报原错误并注明已尝试换源。
+    /// 自动换源：启用池内轮换穷尽后，按站点顺序在其余内置站点搜索同名歌曲重试
+    /// （查询词剥版本括注＋艺人串归一化，见 MusicSourceMatcher.searchQuery）；
+    /// 每站至多一次匹配＋一次池内解析，已失败（条目,音源）组合经会话负缓存整段跳过（T3/AC-007）；
+    /// 成功换站静默（T2/BR-002）；用户取消立即退出不换源；全部失败时报原错误并注明已尝试换源。
+    /// 换站算法核心提取为 MusicCrossSiteSwitcher（Linux 可编译可测，am-crosssite-play T4）；
+    /// 此处仅保留落地接线（urlCache/队列条目替换/landPlayback/终态播报，行为与原实现等价）。
     private func switchSource(for item: CatalogItem, quality: String, originalError: Error) async {
-        guard !Task.isCancelled, playbackRequested else { return }
-        recovery.didSwitchSource()
-        for site in MusicSite.allCases where site != item.site {
-            do {
-                try Task.checkCancellation()
-                guard preferences.autoSwitchSource else { break }
-                let results = try await catalog.search("\(item.title) \(item.subtitle)", site: site, kind: .song)
-                try Task.checkCancellation()
-                guard preferences.autoSwitchSource else { break }
-                guard let matched = MusicSourceMatcher.match(results, for: item) else { continue }
-                let resolved = try await scripts.musicURLInfo(for: matched, quality: quality, allowRotation: preferences.autoSwitchSource)
-                try Task.checkCancellation()
-                guard playbackRequested else { return }
-                guard preferences.autoSwitchSource else { break }
-                urlCache.store(url: resolved.url, item: matched, quality: quality, type: resolved.type,
-                               sourceID: resolved.source.id, sourceIDs: cacheSourceIDs)
-                // 换源落点的同源降档同样播报（FR-010），随后播报实际落地站点。
-                if let (from, to) = resolved.downgrade {
-                    SystemAccessibilityAnnouncer().announce(
-                        MusicFallbackNotice.downgrade(sourceName: resolved.source.name, from: from, to: to, action: "播放"))
-                }
-                SystemAccessibilityAnnouncer().announce("已切换音源：\(site.title)")
-                if let slot = pendingQueue.firstIndex(where: { $0.id == item.id }) { pendingQueue[slot] = matched }
-                landPlayback(matched, url: resolved.url, audioType: resolved.type)
-                return
-            } catch {
-                guard !Task.isCancelled, playbackRequested else { return }
-                continue
-            }
+        var switcher = MusicCrossSiteSwitcher(recovery: recovery)
+        let outcome = await switcher.run(
+            for: item, quality: quality, originalError: originalError, sites: MusicSite.allCases,
+            search: { query, site in try await self.catalog.search(query, site: site, kind: .song) },
+            resolve: { matched, quality in
+                let resolved = try await self.scripts.musicURLInfo(for: matched, quality: quality,
+                    allowRotation: self.preferences.autoSwitchSource, negativeCache: self.sourceFailures)
+                return (url: resolved.url, type: resolved.type, source: resolved.source, downgrade: resolved.downgrade)
+            },
+            autoSwitchSource: { self.preferences.autoSwitchSource },
+            playbackRequested: { self.playbackRequested },
+            pendingQueue: { self.pendingQueue })
+        recovery = switcher.recovery
+        switch outcome {
+        case .aborted:
+            return
+        case .exhausted(let message):
+            pending = nil
+            reportPlaybackError(message)
+        case .landed(let matched, let resolved, let slot):
+            urlCache.store(url: resolved.url, item: matched, quality: quality, type: resolved.type,
+                           sourceID: resolved.source.id, sourceIDs: cacheSourceIDs)
+            if let slot { pendingQueue[slot] = matched }
+            landPlayback(matched, url: resolved.url, audioType: resolved.type)
         }
-        guard !Task.isCancelled, playbackRequested else { return }
-        pending = nil
-        reportPlaybackError("无法播放「\(item.title)」：\(MusicFallbackNotice.attributed(originalError))（已尝试自动换源）")
     }
 
     private func reportPlaybackError(_ message: String) {
@@ -845,7 +835,7 @@ final class MusicSession: ObservableObject {
             case .kg: KaraokeLyrics.parse(kwlrc: text)
             case .tx: KaraokeLyrics.parse(qrc: text)
             case .wy: KaraokeLyrics.parse(yrc: text)
-            case .kw, .mg: nil
+            case .kw, .mg, .am: nil
             }
             guard let lyrics else { throw NativeCatalogError.malformed }
             return lyrics
@@ -872,6 +862,7 @@ struct MusicAppView: View {
                 Group {
                     switch panel {
                     case .shareFile(let url): MusicAudioFileShare(url: url)
+                    case .songInfo(let item): MusicSongInformationScreen(item: item)
                     case .scripts: MusicScriptManagerView(store: session.scripts)
                     case .fileImport(let url): MusicFileImportScreen(url: url).id(url)
                     case .settings: MusicPreferencesView(preferences: session.preferences)
@@ -879,7 +870,7 @@ struct MusicAppView: View {
                     case .player(let showLyrics): PlayerScreen(session: session, player: session.player, opensWithLyrics: showLyrics)
                     case .add(let item): AddSongToPlaylistScreen(store: session.library, item: item)
                     case .playlists: MusicPlaylistManagementView(store: session.library)
-                    case .album(let item): MusicAlbumDetailScreen(albums: session.albums, library: session.library, album: item)
+                    case .album(let item): CatalogDetailScreen(item: item)
                     case .queue: MusicQueuePanel(session: session)
                     }
                 }.toolbar {
