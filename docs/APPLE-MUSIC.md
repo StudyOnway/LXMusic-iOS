@@ -32,6 +32,8 @@ Apple 的自动令牌配置文档将 MusicKit 描述为关联 Bundle ID 的运�
 
 ## 播放职责
 
+2026-11-29 起，匹配 IQON/ikun 配置的音源另有原生完整媒体准备路径，已验证真实服务返回的 ALAC/AAC 完整文件；下段的声明与 URL-only 描述保留作为目录最初接入时的边界，当前播放实现见 [原生媒体准备](APPLE-MUSIC-PLAYBACK.md)。MusicKit 本身仍只负责目录。
+
 `am` 是本应用新增的目录站点标识。自定义源只有声明并实现对应 source/action 才能直接解析某站点；运行时现已接纳 LX 及已适配 Ceru v1 脚本明确声明的 `am`，不自动给未声明的源添加能力。目录请求成功不表示已导入的脚本能解析 Apple Music ID；既有跨站匹配设置和错误处理继续由应用播放层决定。当前两份 ikun v27 脚本均未声明 `am`，线上 Apple 播放未通过验收，详见 `SOURCE-COMPATIBILITY.md`。Apple 目录的预览链接不作为完整歌曲。
 
 Apple 公共目录 API 的 `hasLyrics` 不提供歌词正文。本适配明确返回无内置歌词，继续沿用应用已有歌词回退链路。

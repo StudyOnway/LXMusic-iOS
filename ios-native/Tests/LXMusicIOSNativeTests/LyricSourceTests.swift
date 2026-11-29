@@ -3,10 +3,26 @@ import XCTest
 @testable import LXMusicIOSNative
 
 /// T5 歌词来源优先级决策（Foundation-only 纯逻辑）：
-/// 持久化 .lrc → 本地文件内嵌 → 在线内置站点 → 音源脚本。
+/// 持久化 .lrc → 本地文件内嵌 → 音源脚本 → 在线内置站点（T11，FR-016/FR-017）。
 private struct Failure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+}
+
+/// 线程安全的取词调用记录（Fetch 闭包是 @Sendable，不能捕获可变变量）。
+private final class Requests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names = [String]()
+
+    func record(_ name: String) {
+        lock.lock(); defer { lock.unlock() }
+        names.append(name)
+    }
+
+    var all: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return names
+    }
 }
 
 private enum Outcome: Equatable {
@@ -37,7 +53,7 @@ private func resolve(
 }
 
 final class LyricSourceTests: XCTestCase {
-    // MARK: 优先级顺序
+    // MARK: 优先级顺序（AC-026：本地命中优先，不请求音源与内置站点）
 
     func testPersistedLyricsWinOverAllOtherSources() async {
         let outcome = await resolve(
@@ -67,22 +83,29 @@ final class LyricSourceTests: XCTestCase {
         XCTAssertEqual(outcome, .noEmbeddedLyrics)
     }
 
-    // MARK: 网络段回退与报错
+    // MARK: 网络段（AC-023/AC-024，BR-006）：音源脚本 → 内置站点，皆失败报合并错误
 
-    func testBuiltinLyricsWinOverScriptWhenBothSucceed() async {
+    /// AC-023：音源与内置都命中时取音源（即使不如内置丰富，BR-006），且不请求内置站点。
+    func testScriptLyricsWinOverBuiltinWhenBothSucceed() async {
+        let requests = Requests()
         let outcome = await resolve(
-            builtin: { "在线词" },
-            script: { throw Failure(message: "脚本不应被请求") })
+            builtin: { requests.record("内置"); return "[00:01]在线词\n[00:02]更完整的内置歌词" },
+            script: { requests.record("音源"); return "[00:01]脚本词" })
+        XCTAssertEqual(outcome, .text("[00:01]脚本词"))
+        XCTAssertEqual(requests.all, ["音源"])
+    }
+
+    /// AC-024：音源未命中（未声明／失败／超时／空白回包，经 scripts.lyric 抛错）→ 回退内置站点。
+    func testBuiltinFallbackAfterScriptFailure() async {
+        let requests = Requests()
+        let outcome = await resolve(
+            builtin: { requests.record("内置"); return "在线词" },
+            script: { requests.record("音源"); throw Failure(message: "音源无词") })
         XCTAssertEqual(outcome, .text("在线词"))
+        XCTAssertEqual(requests.all, ["音源", "内置"])
     }
 
-    func testScriptFallbackAfterBuiltinFailure() async {
-        let outcome = await resolve(
-            builtin: { throw Failure(message: "站点炸了") },
-            script: { "脚本词" })
-        XCTAssertEqual(outcome, .text("脚本词"))
-    }
-
+    /// AC-024：两者皆失败沿用现有歌词错误，保留「站点／音源」两侧原因。
     func testBothNetworkSourcesFailReportCombinedError() async {
         let outcome = await resolve(
             builtin: { throw Failure(message: "站点 A") },
@@ -141,18 +164,18 @@ final class LyricSourceTests: XCTestCase {
         XCTAssertEqual(LyricSource.clampedLyricOffset(-.infinity), 0)
     }
 
-    // MARK: 取消语义（内置站点失败后、脚本回退前检查取消）
+    // MARK: 取消语义（音源失败后、内置回退前检查取消）
 
-    func testCancellationSkipsScriptFallback() async {
+    func testCancellationSkipsBuiltinFallback() async {
         await withTaskGroup(of: Outcome.self) { group in
             group.addTask {
                 await resolve(
-                    builtin: {
-                        // 等到取消信号再失败：保证 resolve 在脚本回退前必然观察到取消。
+                    builtin: { "在线词" },
+                    script: {
+                        // 等到取消信号再失败：保证 resolve 在内置回退前必然观察到取消。
                         while !Task.isCancelled { await Task.yield() }
-                        throw Failure(message: "站点炸了")
-                    },
-                    script: { "脚本词" })
+                        throw Failure(message: "音源无词")
+                    })
             }
             group.cancelAll()
             var outcomes: [Outcome] = []

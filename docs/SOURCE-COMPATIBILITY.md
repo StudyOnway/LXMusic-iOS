@@ -148,6 +148,18 @@
 - 在线形态（2026-11-28，真实脚本 v27＋用户密钥，两次探针）：cn 店面《晴天》`535824738`（320k）与《稻香》`1624001324`（flac）经 `/music/url` 均得 HTTP 200＋业务 500「Apple Music 内容不存在」，响应体仅 `{code, message}`，无 `url/kind/ekey/keyEndpoint` 字段；与 2026-11-27 TW 样本及 KunYin 客户端同期表现一致——后端 Apple 内容解析当前对该卡不可得，属服务端状态。适配层端到端验证通过：真实 preload 握手后接纳 `kw/kg/tx/wy/am`（am 恰为 `musicUrl`×`320k/flac/hires`），请求正确转发（POST c.wwwweb.top），脚本错误「获取URL失败, …」按既有链路归因呈现。密钥未入仓库，探针记录在 Git 忽略目录。
   - 真机验收（2026-11-28，attested）：build 8 装入真机后，am 播放未出声并直接进入既有自动换源流程，与在线冒烟预测一致；用户确认自动换源可接受。后续跨站匹配强化另立工作。
 
+## 此前 URL-only 阶段
+
+首页目录、搜索和 Apple Music 元数据继续由原生目录层提供；导入音源只负责播放地址和歌词。已导入但未声明 `am` 的 LX 音源可以按 `musicUrl` 契约接收 Apple ID、`320k`、`flac` 和 `hires` 请求，播放与下载共用同一解析路径。
+
+此前 iOS 只传递 URL，临时判断仅检查 `.m3u8` 后缀和 URL 内 `kind=apple-hls`，并未完整检查 JSON 的 `ekey/keyEndpoint`。这一阶段没有实现原生媒体准备。
+
+## 第五轮：原生完整媒体准备（2026-11-29）
+
+用户提供音源并要求移植后，新增 IQON/ikun 配置识别、完整媒体对象、同源模板请求、Temari 静态库及 Swift HLS/MP4 准备。播放、预取、下载与检测接入专用路径，普通脚本仍保持 HTTP/HTTPS URL 契约。
+
+实际音源对 US Adele《Hello》`1544494392` 返回成功，ALAC 48 kHz/24 bit 与 AAC 两档均经项目原生流程生成完整 M4A，并通过独立全曲解码。CN 两首既有样本仍返回“内容不存在”，不推断全曲库成功率。构建前置步骤、缓存/网络限制及设备验证边界见 [Apple Music 原生媒体准备](APPLE-MUSIC-PLAYBACK.md)。
+
 ## 本次读取的来源
 
 - 聆澜商店：<https://shop.shiqianjiang.cn/>；页面商品实际名称为“聆澜音源”。

@@ -140,6 +140,15 @@ extension UserApiEngineHost: MusicScriptHosting {}
         requests.removeAll()
     }
 
+    /// Wait until requests already accepted by this session have delivered a response.
+    /// The store uses this before handing the source id to a replacement engine.
+    func waitUntilIdle() async {
+        while !pending.isEmpty {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
     private func receive(_ event: Object) {
         // 脚本 console.log 事件（{ action: "log", type, log }，无 data 字段）不参与协议握手，
         // 写入系统日志便于真机排障（工具：pymobiledevice3 syslog）。

@@ -79,7 +79,7 @@ import SwiftUI
 
             Section("音源") {
                 // BR-008（T1）：updateAlert 呈现门控，默认开。
-                Toggle("允许音源提示更新", isOn: $preferences.allowSourceUpdateAlert)
+                Toggle("自动更新音源", isOn: $preferences.allowSourceUpdateAlert)
             }
 
             Section {
@@ -105,7 +105,10 @@ import SwiftUI
             Text("这会删除所有已保存的搜索记录。")
         }
         .alert("清除播放链接缓存？", isPresented: $confirmingClearURLCache) {
-            Button("清除", role: .destructive) { MusicURLCache.clearAll() }
+            Button("清除", role: .destructive) {
+                MusicURLCache.clearAll()
+                AppleMusicPlayback.shared.invalidate()
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("这会删除所有缓存的在线播放链接，下次播放会重新获取。")

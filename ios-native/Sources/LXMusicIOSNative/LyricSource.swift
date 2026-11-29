@@ -17,7 +17,7 @@ enum LyricSourceError: LocalizedError, Equatable {
 
 /// 歌词来源优先级决策（T5，Foundation-only 纯逻辑，Linux 可单测；播放页接线见
 /// MusicSession.lyrics）。优先级：持久化 .lrc（MusicLibraryStore.lyricLocation，
-/// 下载过的歌离线命中）→ 本地文件内嵌歌词 → 在线 BuiltinLyrics → 音源脚本。
+/// 下载过的歌离线命中）→ 本地文件内嵌歌词 → 音源脚本 → 在线 BuiltinLyrics（T11，FR-016/FR-017）。
 enum LyricSource {
     /// 网络段取词（惰性：本地来源命中即不发起请求；调用方需传 Sendable 闭包，
     /// 见 MusicSession.lyrics 对 @MainActor 取词链的封装）。
@@ -25,9 +25,10 @@ enum LyricSource {
 
     /// 本地两级为调用方已就地取好的结果（空串=未命中：无记录/文件缺失/读盘失败/
     /// 空文件/无本地文件/无内嵌元数据），非空白即命中返回；`localOnly`（本地导入
-    /// 文件）在内嵌未命中时抛 `noEmbeddedLyrics` 短路，不发起网络取词。网络段保持
-    /// 既有语义——内置站点命中即返回，失败后在脚本回退前检查取消，两者皆失败抛
-    /// `unavailable`（携带两侧失败描述）。
+    /// 文件）在内嵌未命中时抛 `noEmbeddedLyrics` 短路，不发起网络取词。网络段先问
+    /// 音源——非空文本即采用、不请求内置站点；多音源尝试范围由 MusicScriptStore.lyric
+    /// 按「自动换源」决定，未声明/失败/超时/空白回包均抛错。音源失败后检查取消，再
+    /// 回退内置站点，两者皆失败抛 `unavailable`（携带两侧失败描述）。
     static func resolve(
         localOnly: Bool,
         persisted: String,
@@ -38,12 +39,12 @@ enum LyricSource {
         for text in [persisted, embedded]
         where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
         guard !localOnly else { throw LyricSourceError.noEmbeddedLyrics }
-        do { return try await builtin() }
+        do { return try await script() }
         catch {
             try Task.checkCancellation()
-            let builtinDescription = error.localizedDescription
-            do { return try await script() }
-            catch { throw LyricSourceError.unavailable(builtin: builtinDescription, script: error.localizedDescription) }
+            let scriptDescription = error.localizedDescription
+            do { return try await builtin() }
+            catch { throw LyricSourceError.unavailable(builtin: error.localizedDescription, script: scriptDescription) }
         }
     }
 

@@ -327,7 +327,7 @@ extension MusicSession {
                 let url: URL
                 if let shared = MusicStreamShare.playbackURL(for: item) { url = shared }
                 else { url = try await scripts.musicURLInfo(for: item, quality: preferences.playbackQuality,
-                                                           allowRotation: preferences.autoSwitchSource).url }
+                                                           allowRotation: preferences.autoSwitchSource, shareableOnly: true).url }
                 guard let share = MusicStreamShare(name: item.title, singer: item.subtitle, url: url) else {
                     throw MusicLibraryError.invalidURL
                 }

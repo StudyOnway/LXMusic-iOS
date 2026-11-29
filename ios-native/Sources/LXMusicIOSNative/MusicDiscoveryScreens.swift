@@ -92,22 +92,54 @@ struct MusicLoadView<Value: Sendable, Content: View>: View {
 struct MusicHomeScreen: View {
     @AppStorage("music.homeTab") private var tab = "board"
     @Environment(\.sizeCategory) private var size
+    /// FR-001／AC-002：标签容器的加载规则（仅显示中的容器加载、切回不重载）收口在本类型。
+    @State private var containers = MusicHomeContainers()
+    /// FR-002／FR-005／AC-003：站点层同构收口——每标签选中站点＋每（标签，站点）shown 集。
+    @State private var sites = MusicHomeSites()
+    /// music.homeTab 语义不变：未知持久化值回落歌单。
+    private var selectedTab: MusicHomeTab { MusicHomeTab(rawValue: tab) ?? .playlist }
+
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 28) {
-                if size.isAccessibilityCategory {
-                    categoryPicker.pickerStyle(.menu)
-                } else {
-                    categoryPicker.pickerStyle(.segmented)
-                }
-                ForEach(MusicSite.allCases, id: \.self) { site in
-                    MusicHomeShelf(site: site, kind: tab == "board" ? .board : .playlist)
-                        .id("\(site.rawValue):\(tab)")
-                }
-            }.padding()
+        // 标签栏与站点条固定在滚动容器之外；排行与歌单各一组常驻层级，组内每站一个独立
+        // 滚动容器，非当前的隐藏且不参与交互——各自保留滚动位置与已加载数据（切回不重建、
+        // 不重新请求）；未显示过的站点不挂载、不发请求。
+        VStack(spacing: 0) {
+            pinnedPicker
+            sitePicker
+            ZStack {
+                homeContainer(.board)
+                homeContainer(.playlist)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }.navigationTitle("主页")
             .toolbar { HomeToolbar() }
             .miniPlayerInset()
+            .onAppear { enter(selectedTab) }
+            .onChange(of: selectedTab) { enter($0) }
+    }
+
+    /// 进入标签：标记标签显示并恢复该标签上次停留站点（FR-004，首次／无记录回落酷我）；
+    /// 重复进入已显示过的标签与站点不产生新加载。
+    private func enter(_ homeTab: MusicHomeTab) {
+        containers.markShown(homeTab)
+        sites.select(MusicHomeSelection.site(for: homeTab), for: homeTab)
+    }
+
+    /// 点站点标题切站：更新该标签选中并持久化（FR-004，标签键分开故互不覆盖）；
+    /// 该站点首次显示时才挂载、发起唯一一次加载。
+    private func selectSite(_ site: MusicSite, for homeTab: MusicHomeTab) {
+        sites.select(site, for: homeTab)
+        MusicHomeSelection.setSite(site, for: homeTab)
+    }
+
+    /// 辅助功能字号沿用 .menu，其余 .segmented（惯例同原标签栏）。
+    private var pinnedPicker: some View {
+        Group {
+            if size.isAccessibilityCategory {
+                categoryPicker.pickerStyle(.menu)
+            } else {
+                categoryPicker.pickerStyle(.segmented)
+            }
+        }.padding(.horizontal)
     }
 
     private var categoryPicker: some View {
@@ -115,6 +147,51 @@ struct MusicHomeScreen: View {
             Text("排行").tag("board")
             Text("歌单").tag("playlist")
         }.frame(minHeight: 44)
+    }
+
+    /// 非当前页同时移除无障碍子树，避免 VoiceOver 留在已隐藏的站点内容。
+    private func homeContainer(_ homeTab: MusicHomeTab) -> some View {
+        let isVisible = homeTab == selectedTab
+        return ZStack {
+            ForEach(MusicSite.allCases, id: \.self) { site in
+                siteContainer(homeTab, site)
+            }
+        }
+        .opacity(isVisible ? 1 : 0)
+        .zIndex(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
+        .accessibilityElement(children: isVisible ? .contain : .ignore)
+        .accessibilityHidden(!isVisible)
+    }
+
+    /// 站点标题条：点标题切到该站的独立滚动容器；选择绑定按标签分开，排行与歌单各记各的。
+    private var sitePicker: some View {
+        MusicStationPicker(name: "站点", station: Binding(
+            get: { MusicStation(rawValue: sites.selectedSite(for: selectedTab).rawValue) ?? .kw },
+            set: { if let site = $0.site { selectSite(site, for: selectedTab) } }
+        ), includesAggregate: false)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+    }
+
+    /// 固定每个标签/站点的身份，切换可见性时保留其数据和滚动位置。
+    private func siteContainer(_ homeTab: MusicHomeTab, _ site: MusicSite) -> some View {
+        let isVisible = homeTab == selectedTab && sites.selectedSite(for: homeTab) == site
+        return ZStack(alignment: .topLeading) {
+            if containers.hasShown(homeTab), sites.hasShown(site, for: homeTab) {
+                MusicAppleCatalogAccess(site: site) {
+                    MusicHomeCategories(site: site, kind: homeTab == .board ? .board : .playlist,
+                                        isVisible: isVisible)
+                }
+            }
+        }
+        .id("\(homeTab.rawValue):\(site.rawValue)")
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .opacity(isVisible ? 1 : 0)
+        .zIndex(isVisible ? 1 : 0)
+        .allowsHitTesting(isVisible)
+        .accessibilityElement(children: isVisible ? .contain : .ignore)
+        .accessibilityHidden(!isVisible)
     }
 }
 
@@ -130,49 +207,6 @@ private struct HomeToolbar: ToolbarContent {
             } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }
                 .accessibilityLabel("更多选项")
         }
-    }
-}
-
-private struct MusicHomeShelf: View {
-    @EnvironmentObject var session: MusicSession
-    let site: MusicSite
-    let kind: CatalogKind
-    private var kindName: String { kind == .board ? "榜单" : "歌单" }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            AdaptiveActionStack(spacing: 8) {
-                Text(site.title).font(.title2.bold())
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                moreLink
-            }
-            MusicAppleCatalogAccess(site: site) {
-                MusicLoadView(key: "\(site.rawValue):\(kind.rawValue)", load: {
-                    try await session.catalog.collectionsPage(site, kind: kind).items
-                }) { items in
-                    if items.isEmpty { Text("暂无\(kind.title)").foregroundStyle(.secondary) }
-                    MusicCatalogGrid(items: Array(items.prefix(5)))
-                }
-            }
-        }
-    }
-    private var moreLink: some View {
-        NavigationLink {
-            if kind == .playlist {
-                CatalogCategoriesScreen(site: site, kind: .playlist)
-            } else if site == .am {
-                // 用户 2026-11-27 指令：仅 am 榜单走分类屏（覆盖其 2026-11-24“排行不分类”指令）；其余站点保持直接网格。
-                CatalogCategoriesScreen(site: site, kind: .board)
-            } else {
-                CatalogBoardsScreen(site: site)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text("查看全部")
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold))
-            }.font(.subheadline).frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }.accessibilityLabel("查看全部\(site.title)\(kindName)")
     }
 }
 
@@ -229,7 +263,7 @@ private struct MusicPagedGrid: View {
     private var results: some View {
         VStack(alignment: .leading, spacing: 16) {
             MusicCatalogGrid(items: pager.items, loadMore: loadMore)
-            if pager.busy { ProgressView("正在载入") }
+            if pager.busy || (pager.nextPage == 1 && pager.failure == nil) { ProgressView("正在载入") }
             else if let failure = pager.failure {
                 Text(failure).foregroundStyle(.secondary)
                 Button("重试本页") { next() }.frame(minHeight: 44)
@@ -283,42 +317,63 @@ private struct MusicPagedGrid: View {
     }
 }
 
-private struct CatalogCategoriesScreen: View {
+private struct MusicHomeCategories: View {
     @EnvironmentObject var session: MusicSession
     @Environment(\.sizeCategory) private var size
     let site: MusicSite
     let kind: CatalogKind
-    @State private var revision = 0
+    let isVisible: Bool
+    @StateObject private var model = MusicHomeCatalog()
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 16) {
+                if let failure = model.failure {
+                    Text(failure).foregroundStyle(.secondary)
+                    Button("重试") { Task { await load(refresh: true) } }
+                        .frame(minHeight: 44).disabled(model.busy)
+                }
                 if kind == .playlist {
                     categoryLink(CatalogCategory(id: "", name: site == .mg ? "推荐歌单" : "全部歌单"))
                 }
-                MusicAppleCatalogAccess(site: site) {
-                    MusicLoadView(key: "categories:\(site.rawValue):\(kind.rawValue):\(revision)", load: {
-                        try await session.catalog.categories(site, kind: kind)
-                    }) { categories in
-                        if categories.isEmpty {
-                            Text("暂无分类").foregroundStyle(.secondary)
-                            Button("重试") { revision += 1 }.frame(minHeight: 44)
-                        }
+                if model.showsInitialLoading { ProgressView("正在载入") }
+                if let contents = model.contents {
+                    switch contents {
+                    case .categories(let categories):
+                        if categories.isEmpty { Text("暂无分类").foregroundStyle(.secondary) }
                         ForEach(groups(in: categories), id: \.self) { group in
-                            if !group.isEmpty {
-                                Text(group).font(.headline).accessibilityAddTraits(.isHeader)
+                            if !group.isEmpty { Text(group).font(.headline).accessibilityAddTraits(.isHeader) }
+                            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+                                ForEach(categories.filter { $0.group == group }) { categoryLink($0) }
                             }
-                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: size.isAccessibilityCategory ? 1 : 2),
-                                      alignment: .leading, spacing: 12) {
-                                ForEach(categories.filter { $0.group == group }) { category in
-                                    categoryLink(category)
-                                }
+                        }
+                    case .boards(let boards):
+                        if boards.isEmpty { Text("暂无榜单").foregroundStyle(.secondary) }
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+                            ForEach(boards) { board in
+                                NavigationLink { CatalogDetailScreen(item: board) } label: { entryLabel(board.title) }
                             }
                         }
                     }
                 }
-            }.padding()
-        }.navigationTitle("\(site.title) · \(kind.title)分类").navigationBarTitleDisplayMode(.inline)
-            .miniPlayerInset()
+            }.frame(maxWidth: .infinity, alignment: .leading).padding()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 站点首次访问才挂载；隐藏时完成已发出的请求，切回不取消并抢占同一加载。
+        .task { await load() }
+        .refreshable { await load(refresh: true) }
+    }
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), alignment: .leading), count: size.isAccessibilityCategory ? 1 : 2)
+    }
+    private func load(refresh: Bool = false) async {
+        guard isVisible, !model.busy else { return }
+        let oldFailure = model.failure
+        await model.load(refresh: refresh) {
+            try await session.catalog.homeContents(site, kind: kind, refresh: refresh)
+        }
+        if let failure = model.failure, refresh || oldFailure == nil {
+            SystemAccessibilityAnnouncer().announce(failure)
+        }
     }
     private func groups(in categories: [CatalogCategory]) -> [String] {
         var seen = Set<String>()
@@ -326,10 +381,13 @@ private struct CatalogCategoriesScreen: View {
     }
     private func categoryLink(_ category: CatalogCategory) -> some View {
         NavigationLink { CatalogCategoryResultsScreen(site: site, kind: kind, category: category) } label: {
-            Text(category.name).fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
+            entryLabel(category.name)
         }
+    }
+    private func entryLabel(_ name: String) -> some View {
+        Text(name).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
     }
 }
 
@@ -373,22 +431,6 @@ private struct CatalogCategoryResultsScreen: View {
     }
 }
 
-private struct CatalogBoardsScreen: View {
-    @EnvironmentObject var session: MusicSession
-    let site: MusicSite
-    // 用户 2026-11-24 指令：排行不分类，直接展示该站全部榜单（category 恒为空 = 全部）；am 已按 2026-11-27 指令改走分类屏。
-    private var key: String { "browse:\(site.rawValue):board" }
-    var body: some View {
-        ScrollView {
-            MusicPagedGrid(key: key, site: site) { page in
-                try await session.catalog.collectionsPage(site, kind: .board,
-                    query: CatalogQuery(page: page))
-            }.id(key).padding()
-        }.navigationTitle("\(site.title) · 榜单").navigationBarTitleDisplayMode(.inline)
-            .miniPlayerInset()
-    }
-}
-
 struct MusicSearchScreen: View {
     @EnvironmentObject var session: MusicSession
     @EnvironmentObject var preferences: MusicPreferences
@@ -405,14 +447,18 @@ struct MusicSearchScreen: View {
         if !query.isEmpty { preferences.recordSearch(query) }
     }
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                MusicStationPicker(name: "音乐站点", station: Binding(get: { selected }, set: { station = $0 }))
+        VStack(spacing: 0) {
+            MusicStationPicker(name: "站点", station: Binding(get: { selected }, set: { station = $0 }))
+                .padding(.horizontal)
+            Group {
                 if size.isAccessibilityCategory {
                     resultKindPicker.pickerStyle(.menu)
                 } else {
                     resultKindPicker.pickerStyle(.segmented)
                 }
+            }.padding(.horizontal)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
                 if query.isEmpty {
                     if preferences.showSearchHistory && !preferences.searchHistory.isEmpty {
                         AdaptiveActionStack(spacing: 8) {
@@ -440,7 +486,8 @@ struct MusicSearchScreen: View {
                         AggregateResultsArea(query: query, kind: kind).id(key)
                     }
                 }
-            }.padding()
+                }.padding()
+            }
         }.navigationTitle("搜索")
             .searchable(text: $draft, prompt: "歌曲、专辑或艺人")
             .onSubmit(of: .search) { submit(draft) }

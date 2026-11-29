@@ -27,6 +27,21 @@
 - 修改：直接将 C# 原始实现移植为 C；数组参数、固定宽度无符号运算、输入长度与空指针验证。通过原始 C# 实现生成的独立向量及歌词回归测试核对。
 - 开源导出时已移除原工作区中基于 LDDC 的 Swift DES 移植，本仓库不使用该 GPL-3.0-only 实现。MIT 组件保持 MIT 许可，没有改写为 Apache-2.0。
 
+## Temari
+
+- 作者：Temari contributors，Copyright (c) 2025。
+- 来源：`lumiliya2009/foo_lxmusic` 提交 `67d9f0c38e0b0aa82e02724c82c6a06ec68d24ae` 的 `bridge/Native/temari/`；其包声明原始项目为 `WorldObservationLog/Temari`。
+- 许可：MIT，原文保留在 `ios-native/Native/Temari/LICENSE`；固定文件校验清单为同目录 `UPSTREAM.json`。
+- 使用范围：以静态库链接的样本处理实现。原始 Rust 源码未修改；本项目新增构建脚本、带缓冲区边界检查的 C 桥与 Swift 生命周期管理。
+
+## KunYin Apple 媒体处理
+
+- 作者：ikunshare，Copyright (c) 2026。
+- 来源：KunYin Desktop v1.1.0 的 `src/main/audio/fairplayMp4.ts`、`appleHls.ts`；`foo_lxmusic` 固定快照作接口与行为对照。
+- 许可：MIT，全文见 `LICENSES/KunYin-MIT.txt`。
+- 使用范围：`AppleMusicHLS.swift`、`AppleMusicMP4.swift`、`AppleMusicPreparation.swift` 的 HLS/MP4 索引与样本处理约定。
+- 修改：Swift 原生实现，增加范围与容量限制、取消、完整 M4A 封装及合成测试。
+
 ## 测试资源
 
 `ios-native/Tests/LXMusicIOSNativeTests/Fixtures/` 中的音频为合成测试音，公开的歌词夹具为合成文本及其编码数据；不包含完整商业歌曲或歌词。测试脚本为离线协议夹具，不是实际音源服务。

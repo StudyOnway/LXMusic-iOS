@@ -217,10 +217,22 @@ struct MusicSourceCheckResult: Identifiable {
                     }
                     let before = await network.uncertainFailures
                     do {
-                        let reply = try await engine.resolve("musicUrl", item: item, quality: "128k")
-                        try MusicLinkValidator.gate(reply.value)
-                        let url = try MusicScript.webURL(reply.value)
-                        if let probe { try await probe(url) } else { try await network.probe(url) }
+                        if site == .am, let backend = AppleMusicBackend(script: script, transport: { request, limit in
+                            try await network.fetch(request, limit: limit, followMax: 0)
+                        }) {
+                            let quality = MusicQuality.resolve(requested: "320k", supported: engine.declaredQualities(for: .am)) ?? "320k"
+                            let resource = try await AppleMusicPlayback.shared.resolve(script: script, songID: item.key,
+                                                                                      quality: quality, backend: backend)
+                            if resource.url.isFileURL {
+                                guard AppleMusicPlayback.contains(resource.url) else { throw MusicLibraryError.invalidAudio }
+                            } else if let probe { try await probe(resource.url) }
+                            else { try await network.probe(resource.url) }
+                        } else {
+                            let reply = try await engine.resolve("musicUrl", item: item, quality: "128k")
+                            try MusicLinkValidator.gate(reply.value)
+                            let url = try MusicScript.webURL(reply.value)
+                            if let probe { try await probe(url) } else { try await network.probe(url) }
+                        }
                         try Task.checkCancellation()
                         results[index].sites.append(.init(site: site, song: item.title, verdict: .passed, detail: "音频响应有效"))
                     } catch {
@@ -245,6 +257,13 @@ struct MusicSourceCheckResult: Identifiable {
 
     static func isUncertain(_ error: Error) -> Bool {
         if error is URLError || error is MusicSourceCheckError || error is CancellationError { return true }
+        if let backend = error as? AppleMusicBackendError {
+            switch backend {
+            case .network, .service: return true
+            case .http(let code): return code == 429 || code >= 500
+            default: break
+            }
+        }
         let message = error.localizedDescription.lowercased()
         return ["429", "502", "503", "限流", "频繁", "限制", "超时", "网络", "暂不可用", "timeout", "timed out", "network", "rate limit", "too many"]
             .contains { message.contains($0) }

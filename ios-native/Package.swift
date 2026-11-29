@@ -1,6 +1,10 @@
 // swift-tools-version: 6.0
 
 import PackageDescription
+import Foundation
+
+let temariLibraries = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent(".build/temari").path
 
 let package = Package(
     name: "LXMusicIOSNative",
@@ -17,6 +21,15 @@ let package = Package(
         ),
     ],
     targets: [
+        .target(
+            name: "LXTemari",
+            path: "Sources/LXTemari",
+            linkerSettings: [
+                .linkedLibrary("temari"),
+                .unsafeFlags(["-L\(temariLibraries)/ios"], .when(platforms: [.iOS])),
+                .unsafeFlags(["-L\(temariLibraries)/host"], .when(platforms: [.macOS, .linux])),
+            ]
+        ),
         // UserApi 脚本引擎（ObjC++/JavaScriptCore，T16 自 RN 包装剥离迁入）。
         // SwiftPM 不支持 Swift/C 混编 target，引擎独立成 target；__APPLE__ 守卫使其
         // 在 Linux host（swift test）上编译为空翻译单元。LXUserApiZlib.c 为纯 C，
@@ -35,7 +48,7 @@ let package = Package(
         ),
         .target(
             name: "LXMusicIOSNative",
-            dependencies: ["LXUserApiEngine"],
+            dependencies: ["LXUserApiEngine", "LXTemari"],
             path: "Sources/LXMusicIOSNative",
             resources: [
                 // userapi 三资源（T4 逐字节副本）随 App bundle 分发（T16）。
@@ -44,7 +57,7 @@ let package = Package(
         ),
         .testTarget(
             name: "LXMusicIOSNativeTests",
-            dependencies: ["LXMusicIOSNative", "LXUserApiEngine"],
+            dependencies: ["LXMusicIOSNative", "LXUserApiEngine", "LXTemari"],
             path: "Tests/LXMusicIOSNativeTests",
             resources: [.copy("Fixtures")]
         ),

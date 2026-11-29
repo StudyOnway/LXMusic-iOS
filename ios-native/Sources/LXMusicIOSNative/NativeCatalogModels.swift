@@ -82,6 +82,10 @@ enum MusicStation: String, Codable, CaseIterable, Sendable {
 
     /// VoiceOver 与可见菜单共用站点名称。
     var switchActionTitle: String { "切换到\(title)" }
+
+    static func choices(includingAggregate: Bool) -> [Self] {
+        allCases.filter { includingAggregate || !$0.isAggregate }
+    }
 }
 
 enum CatalogKind: String, Codable, CaseIterable, Sendable {

@@ -103,4 +103,17 @@ import XCTest
         XCTAssertEqual(pager.items.map(\.key), ["a", "c"])
         XCTAssertFalse(pager.hasMore)
     }
+
+    func testRefreshReplacesFirstPageAndKeepsOldItemsWhenRefreshFails() async {
+        let pager = CatalogPager()
+        await pager.loadNext { _ in CatalogPage(items: [self.song("old")], total: 2, hasMore: true) }
+        await pager.refresh { _ in CatalogPage(items: [self.song("new")], total: 1, hasMore: false) }
+        XCTAssertEqual(pager.items.map(\.key), ["new"])
+        XCTAssertEqual(pager.nextPage, 2)
+        XCTAssertFalse(pager.hasMore)
+
+        await pager.refresh { _ in throw NativeCatalogError.offline }
+        XCTAssertEqual(pager.items.map(\.key), ["new"])
+        XCTAssertEqual(pager.failure as? String, NativeCatalogError.offline.localizedDescription)
+    }
 }

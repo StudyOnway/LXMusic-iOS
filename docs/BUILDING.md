@@ -98,6 +98,8 @@ Windows 用户在 WSL 内执行这组 Linux 命令；若还需从 WSL 连接真�
 
 ## 主机测试
 
+Apple 媒体准备依赖项目自带的 Temari Rust 源码。首次构建前安装 Rust 1.85.1，在仓库根目录运行 `bash tools/build-temari.sh host`；iOS 设备构建前安装 `aarch64-apple-ios` 标准库并运行 `bash tools/build-temari.sh ios`。完整步骤与架构范围见 [原生库说明](../ios-native/Native/Temari/README.md)。库产物位于忽略目录，缺失时 Swift 链接会失败。
+
 在仓库根目录执行：
 
 ```bash

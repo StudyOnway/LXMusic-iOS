@@ -195,6 +195,15 @@ final class MusicLibraryStore {
                   progress: MusicDownloadManager.Progress? = nil) async throws {
         try requireWritable()
         guard item.kind == .song, !item.key.hasPrefix("local:") else { throw MusicLibraryError.notSong }
+        if url.isFileURL {
+            guard AppleMusicPlayback.contains(url) else { throw MusicLibraryError.invalidURL }
+            let preferredName = MusicLibraryAudio.templateFileName(
+                template: MusicPreferences.downloadFileNameTemplate(), title: item.title, artist: item.subtitle)
+            let file = try await MusicLibraryAudio.stage(url, in: media, response: nil, preferredName: preferredName)
+            try install(Entry(origin: .download, item: item, file: file,
+                              quality: quality.flatMap { MusicQuality.values.contains($0) ? $0 : nil }))
+            return
+        }
         guard ["https", "http"].contains(url.scheme?.lowercased()), url.host != nil else {
             throw MusicLibraryError.invalidURL
         }

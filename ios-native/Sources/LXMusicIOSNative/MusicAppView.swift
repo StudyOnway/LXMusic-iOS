@@ -121,7 +121,7 @@ final class MusicSession: ObservableObject {
                 return (resolved.url, resolved.type)
             },
             quality: { [preferences] in preferences.downloadQuality },
-            // 下载持久化歌词的取词链（T7）：与 MusicSession.lyrics 的网络段一致（内置→脚本），
+            // 下载持久化歌词的取词链（T7）：沿用内置站点优先、音源脚本兜底，
             // 此时不依赖播放状态；失败抛错由调用方静默跳过。
             fetchLyrics: { [scripts] item in
                 do { return try await BuiltinLyrics().lyric(for: item) }
@@ -735,6 +735,7 @@ final class MusicSession: ObservableObject {
     func clearMusicURL(for item: CatalogItem) {
         cancelPreparation()
         urlCache.clear(item: item)
+        if item.site == .am { AppleMusicPlayback.shared.invalidate(songID: item.key) }
         SystemAccessibilityAnnouncer().announce("已清除播放链接缓存")
     }
 
@@ -748,9 +749,10 @@ final class MusicSession: ObservableObject {
     }
 
     /// 播放页取词（T5 四级优先链，决策纯函数见 LyricSource.resolve）：
-    /// 持久化 .lrc（下载过的歌离线命中）→ 本地文件内嵌 → 在线内置站点 → 音源脚本。
+    /// 持久化 .lrc（下载过的歌离线命中）→ 本地文件内嵌 → 音源脚本 → 在线内置站点。
     /// 前两级就地取值（持久化为小文本同步读，内嵌沿用 AVURLAsset 元数据读取；
-    /// 空串=未命中）；网络两级为 Sendable 惰性闭包（命中即不发起请求）。
+    /// 空串=未命中）；网络两级为 Sendable 惰性闭包（命中即不发起请求）。音源段的多源
+    /// 尝试跟随「自动换源」（FR-017/BR-005），开关值在主线程读定后捕获进闭包。
     func lyrics(_ item: CatalogItem) async throws -> String {
         let persisted = library.lyricLocation(for: item)
             .map { (try? String(contentsOf: $0, encoding: .utf8)) ?? "" } ?? ""
@@ -758,12 +760,13 @@ final class MusicSession: ObservableObject {
         if let url = library.localURL(for: item) {
             embedded = (try? await AVURLAsset(url: url).load(.lyrics)) ?? ""
         }
+        let allowRotation = preferences.autoSwitchSource
         return try await LyricSource.resolve(
             localOnly: item.key.hasPrefix("local:"),
             persisted: persisted,
             embedded: embedded,
             builtin: { try await BuiltinLyrics().lyric(for: item) },
-            script: { [scripts] in try await scripts.lyric(for: item) })
+            script: { [scripts] in try await scripts.lyric(for: item, allowRotation: allowRotation) })
     }
 
     private var lyricCache = LyricLineCache()

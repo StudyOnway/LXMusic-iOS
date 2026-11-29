@@ -59,6 +59,30 @@ import Combine
             failure = error.localizedDescription
         }
     }
+
+    /// 首页下拉刷新：保留旧内容，只有第一页成功后才替换；旧页在途结果因 generation 失效。
+    func refresh(_ fetch: (Int) async throws -> CatalogPage) async {
+        guard !busy else { return }
+        let token = UUID()
+        generation = token
+        busy = true; failure = nil
+        defer { if generation == token { busy = false } }
+        do {
+            let page = try await fetch(1)
+            try Task.checkCancellation()
+            guard generation == token else { return }
+            var ids = Set<String>()
+            let fresh = page.items.filter { ids.insert($0.id).inserted }
+            guard page.items.isEmpty || !fresh.isEmpty else {
+                failure = "站点重复返回上一页内容，暂时无法刷新。请重试。"
+                return
+            }
+            items = fresh; seenIDs = ids; total = page.total; hasMore = page.hasMore; nextPage = 2
+        } catch {
+            guard generation == token, !Task.isCancelled, !(error is CancellationError) else { return }
+            failure = error.localizedDescription
+        }
+    }
 }
 
 #if canImport(Combine)

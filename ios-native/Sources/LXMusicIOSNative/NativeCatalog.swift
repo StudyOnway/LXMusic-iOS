@@ -89,6 +89,16 @@ struct NativeCatalog: Sendable {
         return try await cachedPage(.collections(kind), site, kind, query: query, key: "collections")
     }
 
+    /// 首页下拉刷新专用入口：绕过五分钟结果缓存。
+    func refreshCollectionsPage(_ site: MusicSite, kind: CatalogKind,
+                                query: CatalogQuery = .init()) async throws -> CatalogPage {
+        guard kind == .board || kind == .playlist,
+              query.page > 0, (1...100).contains(query.pageSize),
+              query.page <= Int.max / query.pageSize else { throw NativeCatalogError.malformed }
+        if site == .am { return try await appleMusic.page(.collections(kind), kind: kind, query: query) }
+        return try await items(.collections(kind), site, kind, query: query)
+    }
+
     func tracks(_ item: CatalogItem) async throws -> [CatalogItem] { try await tracksPage(item).items }
 
     func detail(_ item: CatalogItem) async throws -> CatalogItem {

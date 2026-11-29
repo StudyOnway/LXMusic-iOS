@@ -57,6 +57,7 @@ import Combine
     private let http: URLSession
     private let makeHost: @MainActor () throws -> MusicScriptHosting
     private let timeout: UInt64
+    private let applePlayback: AppleMusicPlayback
     /// updateAlert 呈现门控（默认读「允许音源提示更新」，可注入覆写供测试）。
     private let updateAlertEnabled: () -> Bool
     /// 每个启用源一个常驻引擎会话（懒启动）；轮换直接复用，删除/停用即停。
@@ -75,6 +76,7 @@ import Combine
 
     // updateAlertEnabled 置于 makeHost 之后（尾闭包前向扫描先命中 makeHost，既有调用点不受影响）。
     init(file: URL, http: URLSession = MusicScriptHTTP.makeSession(), timeout: UInt64 = 20_000_000_000,
+         applePlayback: AppleMusicPlayback = .shared,
          makeHost: @escaping @MainActor () throws -> MusicScriptHosting = {
              #if canImport(CommonCrypto) && canImport(JavaScriptCore)
              return UserApiEngineHost()
@@ -86,6 +88,7 @@ import Combine
         self.file = file
         self.http = http
         self.timeout = timeout
+        self.applePlayback = applePlayback
         self.makeHost = makeHost
         self.updateAlertEnabled = updateAlertEnabled
         do {
@@ -112,6 +115,17 @@ import Combine
         let (data, response) = fetched
         guard (200..<300).contains(response.statusCode) else { throw MusicScriptError("获取脚本失败：HTTP \(response.statusCode)。") }
         return try MusicScript.preview(data, origin: response.url?.absoluteString ?? url.absoluteString)
+    }
+
+    /// 音源自动更新下载（T8 FR-010）：沿用链接导入同一通道与限额（仅 http/https、无凭据、30 秒超时、
+    /// 2 MiB、2xx）取回更新正文；错误文案沿用既有「获取脚本失败」结构，不携带地址（可能含密钥，SPEC §12）。
+    func fetchUpdateBody(_ link: String) async throws -> Data {
+        let url = try MusicScript.webURL(link.trimmingCharacters(in: .whitespacesAndNewlines))
+        let fetched: (Data, HTTPURLResponse)
+        do { fetched = try await MusicScriptHTTP.fetch(MusicScriptHTTP.defaultRequest(url, timeout: 30), session: http, limit: MusicScript.byteLimit) }
+        catch { throw MusicPlaybackFailure.stage("获取脚本失败", error) }
+        guard (200..<300).contains(fetched.1.statusCode) else { throw MusicScriptError("获取脚本失败：HTTP \(fetched.1.statusCode)。") }
+        return fetched.0
     }
 
     func preview(document: URL) async throws -> MusicScript {
@@ -143,10 +157,57 @@ import Combine
         let engine = try MusicScriptSession(id: id, host: makeHost(), http: http, timeout: timeout)
         // BR-008（T1）：updateAlert 按设置门控后入队呈现队列（幂等在会话侧收口）。
         engine.onUpdateAlert = { [weak self] alert in
-            guard let self, updateAlertEnabled() else { return }
-            pendingUpdateAlerts.append(alert)
+            guard let self, self.updateAlertEnabled() else { return }
+            if alert.updateURL == nil {
+                self.pendingUpdateAlerts.append(alert)
+                return
+            }
+            Task { @MainActor [weak self] in
+                await self?.handleUpdateAlert(alert)
+            }
         }
         return engine
+    }
+
+    private func handleUpdateAlert(_ alert: MusicScriptUpdateAlert) async {
+        guard updateAlertEnabled(), let current = scripts.first(where: { $0.id == alert.scriptID }),
+              enabledIDs.contains(alert.scriptID) else { return }
+        guard let updateURL = alert.updateURL else {
+            pendingUpdateAlerts.append(alert)
+            return
+        }
+        let decision = await MusicScriptUpdate.decide(current: current, link: updateURL.absoluteString) { [weak self] link in
+            guard let self else { throw MusicScriptError("音源更新失败。") }
+            return try await self.fetchUpdateBody(link)
+        }
+        guard case .replace(let replacement) = decision else {
+            if case .fallback = decision { pendingUpdateAlerts.append(alert) }
+            return
+        }
+        do { try await replace(replacement) }
+        catch { pendingUpdateAlerts.append(alert) }
+    }
+
+    /// Replace an enabled source in place. The new session must handshake first;
+    /// the old session remains registered until its accepted requests are idle.
+    private func replace(_ replacement: MusicScript) async throws {
+        guard let index = archive.scripts.firstIndex(where: { $0.id == replacement.id }),
+              archive.enabledIDs.contains(replacement.id) else { throw CancellationError() }
+        let newEngine = try session(replacement.id)
+        try await newEngine.start(replacement)
+        guard archive.enabledIDs.contains(replacement.id), archive.scripts.indices.contains(index),
+              archive.scripts[index].id == replacement.id else {
+            newEngine.stop(); throw CancellationError()
+        }
+        var next = archive
+        next.scripts[index] = replacement
+        do { try save(next) }
+        catch { newEngine.stop(); throw error }
+        let old = engines[replacement.id]
+        if let old { await old.waitUntilIdle() }
+        applePlayback.invalidate(sourceID: replacement.id)
+        engines[replacement.id] = newEngine
+        old?.stop()
     }
 
     /// 引擎懒启动：池内源首次解析或显式启用时握手；失败即弃。
@@ -227,6 +288,7 @@ import Combine
         playbackSourceID = nil
         for engine in engines.values { engine.stop() }
         engines.removeAll()
+        applePlayback.invalidate()
     }
 
     /// 停用单个源：移出启用池并停其引擎，脚本保留（可重新启用）。
@@ -242,6 +304,7 @@ import Combine
         next.enabledIDs.remove(at: index)
         try save(next)
         engines.removeValue(forKey: id)?.stop()
+        applePlayback.invalidate(sourceID: id)
         if wasPlaying {
             playbackSourceID = nil
             if let removed { onActiveSourceRemoved?(removed, replacement) }
@@ -274,6 +337,7 @@ import Combine
         next.enabledIDs.removeAll { $0 == id }
         try save(next)
         if let engine = engines.removeValue(forKey: id) { engine.stop() }
+        applePlayback.invalidate(sourceID: id)
         if wasPlaying {
             playbackSourceID = nil
             if let removed { onActiveSourceRemoved?(removed, replacement) }
@@ -301,7 +365,7 @@ import Combine
     /// 成功携带（用户请求档→回包协商档）降档信息。取消（停用/删除/用户停止）立即中断不降档不轮换。
     /// `startingFrom` 指定起试源（停用/删除最近播放源后的接续切换，AC-007）：按池序回绕轮换；
     /// 指定源不在池中则维持池序。
-    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
         if let loadError { throw MusicScriptError(loadError) }
         var pool = enabledScripts
         if let preferred, let index = pool.firstIndex(where: { $0.id == preferred.id }) {
@@ -321,13 +385,31 @@ import Combine
                 var tierError: Error?
                 for tier in attemptTiers(action: action, requested: quality, site: item.site, engine: engine) {
                     do {
-                        let reply = try await engine.resolve(action, item: item, quality: tier)
+                        let reply: (value: String, type: String?, lxlyric: String?)
+                        let native = action == "musicUrl" && item.site == .am
+                            ? AppleMusicBackend(script: script, session: http) : nil
+                        if let native {
+                            let resource: AppleMusicPlayback.Resource
+                            if shareableOnly {
+                                let media = try await native.media(songID: item.key, quality: tier)
+                                guard !media.isHLS else { throw MusicScriptError("此歌曲没有可分享的播放链接。") }
+                                try await native.validateDirect(media)
+                                resource = .init(url: media.url, quality: media.quality)
+                            } else {
+                                resource = try await applePlayback.resolve(script: script, songID: item.key, quality: tier, backend: native)
+                            }
+                            reply = (resource.url.absoluteString, resource.quality, nil)
+                        } else {
+                            reply = try await engine.resolve(action, item: item, quality: tier)
+                        }
+                        try Task.checkCancellation()
                         // 回包抵达前源被停用/删除则作废（与既有 disable 语义一致）。
-                        guard engines[script.id] === engine else { throw CancellationError() }
+                        guard engines[script.id] === engine, enabledIDs.contains(script.id),
+                              scripts.first(where: { $0.id == script.id })?.code == script.code else { throw CancellationError() }
                         // BR-003/T2/T3：取链结果双重闸——webURL 管 scheme/host/userinfo（既有文案），
                         // 增量闸接管裸域名/无资源/加密容器；musicUrl 失败即同源降档重试（FR-010），
                         // 不落缓存、不落地播放。歌词回包是文本，不参与 URL 闸门。
-                        if action == "musicUrl" {
+                        if action == "musicUrl", !(native != nil && URL(string: reply.value).map(AppleMusicPlayback.contains) == true) {
                             _ = try MusicScript.webURL(reply.value)
                             try MusicLinkValidator.gate(reply.value)
                         }
@@ -376,25 +458,34 @@ import Combine
     /// 启用池轮换受 `allowRotation`（preferences.autoSwitchSource 总控）；
     /// `startingFrom` 接续切换起试源（停用/删除最近播放源后的播放联动，AC-007）；
     /// `negativeCache` 播放会话级（条目,音源）失败负缓存（FR-005/BR-003，T3，调用侧注入）。
-    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
-        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred, markAsUsed: markAsUsed, negativeCache: negativeCache)
-        return (try MusicScript.webURL(reply.value), reply.type, reply.source, reply.downgrade)
+    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred, markAsUsed: markAsUsed, negativeCache: negativeCache, shareableOnly: shareableOnly)
+        return (try resolvedURL(reply.value), reply.type, reply.source, reply.downgrade)
     }
 
     /// 下载路径兼容包装：只需直链，不关心音质 type；固定池首源不轮换；同源降档链同样适用。
     func musicURL(for item: CatalogItem, quality: String = "128k") async throws -> URL {
-        try MusicScript.webURL(await resolve("musicUrl", item: item, quality: quality, allowRotation: false).value)
+        try resolvedURL(await resolve("musicUrl", item: item, quality: quality, allowRotation: false).value)
     }
 
-    /// 歌词路径：固定池首源不轮换（歌词有独立的内置兜底链）。
-    func lyric(for item: CatalogItem) async throws -> String { try await lyricPayload(for: item).lyric }
+    private func resolvedURL(_ value: String) throws -> URL {
+        if let url = URL(string: value), AppleMusicPlayback.contains(url) { return url }
+        return try MusicScript.webURL(value)
+    }
+
+    /// 歌词路径：默认只试池首源不轮换（下载持久化与逐字歌词脚本通道的既有口径）；`allowRotation`
+    /// （播放页按「自动换源」传入，FR-017/BR-005）为真时按换源优先级逐个尝试声明了该站歌词的
+    /// 已启用音源，全部未命中抛最后一个错误（由 LyricSource 回退内置站点）。
+    func lyric(for item: CatalogItem, allowRotation: Bool = false) async throws -> String { try await lyricPayload(for: item, allowRotation: allowRotation).lyric }
 
     /// 歌词回包容器（FR-033 脚本通道）：`lyric` 逐行文本 + `lxlyric` 官方预留字级 JSON
     /// （老音源不回传该字段时为 nil）。
     struct LyricPayload { let lyric: String; let lxlyric: String? }
 
-    func lyricPayload(for item: CatalogItem) async throws -> LyricPayload {
-        let reply = try await resolve("lyric", item: item, allowRotation: false)
+    /// 取词不标记最近播放源：`resolve` 默认 `markAsUsed` 会把答词的源记为 playbackSourceID，
+    /// 改变停用／删除「最近播放源」时的播放联动（AC-007），歌词路径固定传 false。
+    func lyricPayload(for item: CatalogItem, allowRotation: Bool = false) async throws -> LyricPayload {
+        let reply = try await resolve("lyric", item: item, allowRotation: allowRotation, markAsUsed: false)
         return LyricPayload(lyric: reply.value, lxlyric: reply.lxlyric)
     }
 }

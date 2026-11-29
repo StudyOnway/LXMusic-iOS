@@ -1,0 +1,57 @@
+{
+  "repository": "https://github.com/lumiliya2009/foo_lxmusic",
+  "commit": "67d9f0c38e0b0aa82e02724c82c6a06ec68d24ae",
+  "path": "bridge/Native/temari/",
+  "files": [
+    {
+      "path": "Cargo.lock",
+      "gitBlob": "fe671c9853917fcdcad2f3c8d2aa005648676b81",
+      "sha256": "400d39f8f88548890b88f4568b02771e26f5f3016a696e70dc18093c9615992d"
+    },
+    {
+      "path": "Cargo.toml",
+      "gitBlob": "79e913baad08acb4d3252b66e3df299a187bf64f",
+      "sha256": "12a44d3ab13d6c68e1818c226580aa4f9558b13173d35d01642ab5906a367950"
+    },
+    {
+      "path": "LICENSE",
+      "gitBlob": "467747a99d5c5ecd36e7bae02f1bdcb1400b8b34",
+      "sha256": "d090f23b7371b8f2181b9b48fa8e9c3836748f7ce915f31296900ec91070faa7"
+    },
+    {
+      "path": "src/ffi.rs",
+      "gitBlob": "40bbbad0c8d413d0e93e9a98a891fd0af69a412c",
+      "sha256": "6608e4f7a9f69c9a9572ade1363b0428ca6b4c34cea0a947fa9e983ec45f5031"
+    },
+    {
+      "path": "src/lib.rs",
+      "gitBlob": "90dcd6f194cc534c08a6c054d980afc3d6625319",
+      "sha256": "cce1068736b3cc69880ab7d8b508de7a33e4cb4d72a590fd4d5f9d0db6da7b52"
+    },
+    {
+      "path": "src/pool.rs",
+      "gitBlob": "f24d2a8e7a2852d00f317aee579ca4848a820504",
+      "sha256": "b28eee45c292ffebf3791dab57c6edf9ecc1e6615a52a95c732933cf2b3c8eba"
+    },
+    {
+      "path": "src/rounds.rs",
+      "gitBlob": "7549f85a460e7a5168addb5ac1bb6af908b00667",
+      "sha256": "ffe0054d71ba685d6fc681e8e2fb2dec8f2d62a845f3858bdd4ff286e89be6d7"
+    },
+    {
+      "path": "src/rounds_gen.rs",
+      "gitBlob": "1330cfa1817fbc04dc46f8278935bbf3f70450ab",
+      "sha256": "af9bf591be0c3662c739e9a067c7c5cac4de229c1a8b091a19e367e111b23481"
+    },
+    {
+      "path": "src/stream.rs",
+      "gitBlob": "1aac28e650d144d4bdfd161c1bdb4f190c8dc09d",
+      "sha256": "bcde1fb63b70848181aa7858bd9df9b27ef359689cbdd260fd65fc21d451926b"
+    },
+    {
+      "path": "src/template.rs",
+      "gitBlob": "3a477d8e26311233d976fe04986416cbc6f57078",
+      "sha256": "6633cc296f44008b3e0646e1e99e2170b7f66347b1426c03918e5768d1479485"
+    }
+  ]
+}

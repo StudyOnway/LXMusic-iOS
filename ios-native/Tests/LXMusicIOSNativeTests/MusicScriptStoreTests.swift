@@ -1335,6 +1335,101 @@ private final class ScriptURLProtocol: URLProtocol {
         XCTAssertEqual(asked, [3, 1])
     }
 
+    // MARK: 歌词音源优先与多音源规则（home-tabs-source-refresh T11：FR-016/FR-017/BR-005/BR-006）
+    // 逐行歌词顺序（已下载 .lrc → 内嵌 → 音源 → 内置站点）的决策在 LyricSourceTests；此处锁音源侧：
+    // 未命中判定（AC-024）、多音源尝试跟随「自动换源」（AC-025）、取词不改最近播放源。
+    // 逐字歌词顺序（AC-027）仍由 KaraokeLyricsTests.swift 的既有用例（KaraokeSourceTests 等）锁定，
+    // 本任务不改动。
+
+    /// 歌词未命中的四种形态（AC-024／SPEC §11）。
+    private enum LyricMiss: CaseIterable { case undeclared, failed, timedOut, blank }
+
+    /// AC-024（含 SPEC §11 超时行）：音源未声明该站歌词、请求失败、超时或返回空白文本均视为未命中——
+    /// 只试池首时抛错，LyricSource 回退内置站点；未声明不出网。
+    func testUndeclaredFailedTimedOutOrBlankLyricFallsBackToBuiltin() async throws {
+        for miss in LyricMiss.allCases {
+            let host = ScriptTestHost()
+            host.actions = miss == .undeclared ? ["musicUrl"] : ["musicUrl", "lyric"]
+            let store = MusicScriptStore(file: try location(), timeout: miss == .timedOut ? 60_000_000 : 20_000_000_000) { host }
+            try await store.enable(script("Only"))
+            var requests = 0
+            host.sent = { _, request in
+                requests += 1
+                switch miss {
+                case .failed:
+                    host.event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": "歌词请求失败"])
+                case .blank: host.reply(request, value: " \n\t")
+                case .undeclared, .timedOut: break // 未声明不出网；超时不回包
+                }
+            }
+            let text = try await LyricSource.resolve(
+                localOnly: false, persisted: "", embedded: "", builtin: { "在线词" },
+                script: { [item] in try await store.lyric(for: item) })
+            XCTAssertEqual(text, "在线词", "\(miss)")
+            XCTAssertEqual(requests, miss == .undeclared ? 0 : 1, "\(miss)")
+        }
+    }
+
+    /// AC-025/BR-005：歌词多音源尝试跟随「自动换源」——开：按换源优先级跳过未声明歌词的池首、
+    /// 轮换过请求失败的源，取到第一个答词的源即停，全部未命中抛最后一个错误；关（含默认值——
+    /// 下载持久化与逐字歌词脚本通道不轮换）：只试池首后抛错。均由 LyricSource 回退内置站点。
+    func testLyricRotationFollowsAutoSwitchSource() async throws {
+        var hosts = [ScriptTestHost]()
+        let store = MusicScriptStore(file: try location()) {
+            let host = ScriptTestHost()
+            if hosts.isEmpty { host.actions = ["musicUrl"] } // 池首 S1 不声明歌词
+            hosts.append(host)
+            return host
+        }
+        let pool = try [script("S1"), script("S2"), script("S3")]
+        for script in pool { try await store.enable(script) }
+        var asked = [0, 0, 0]
+        func failLyrics(_ index: Int, _ message: String) {
+            hosts[index].sent = { _, request in
+                asked[index] += 1
+                hosts[index].event("response", ["requestKey": request["requestKey"]!, "status": false, "errorMessage": message])
+            }
+        }
+        failLyrics(1, "源2歌词失败")
+        hosts[2].sent = { _, request in asked[2] += 1; hosts[2].reply(request, value: "[00:01]from S3") }
+
+        let text = try await store.lyric(for: item, allowRotation: true)
+        XCTAssertEqual(text, "[00:01]from S3")
+        XCTAssertEqual(asked, [0, 1, 1]) // S1 未声明不出网 → S2 失败 → S3 命中即停
+
+        failLyrics(2, "源3歌词失败")
+        do { _ = try await store.lyric(for: item, allowRotation: true); XCTFail("全部未命中应抛错回退内置站点") }
+        catch { XCTAssertEqual(error.localizedDescription, "源3歌词失败") }
+        XCTAssertEqual(asked, [0, 2, 2])
+
+        do { _ = try await store.lyric(for: item); XCTFail("自动换源关闭（默认）时只试池首") }
+        catch { XCTAssertEqual(error.localizedDescription, "当前音源不提供该站点的歌词。") }
+        XCTAssertEqual(asked, [0, 2, 2])
+    }
+
+    /// 取词不改「最近播放源」：`resolve` 默认 `markAsUsed` 会把答词的源记为 playbackSourceID，改变
+    /// 停用／删除「最近播放源」时的播放联动（AC-007）。歌词路径不标记——最近播放源为 S2 时池首 S1
+    /// 答词，停用 S2 仍触发联动（接续 S1），停用 S1 不触发。
+    func testLyricFetchDoesNotReplaceTheCurrentPlaybackSource() async throws {
+        var hosts = [ScriptTestHost]()
+        let store = MusicScriptStore(file: try location()) {
+            let host = ScriptTestHost(); hosts.append(host); return host
+        }
+        let pool = try [script("S1"), script("S2")]
+        for script in pool { try await store.enable(script) }
+        hosts[1].sent = { _, request in hosts[1].reply(request, value: "https://media.example/s2") }
+        _ = try await store.musicURLInfo(for: item, startingFrom: pool[1]) // S2 成为最近播放源
+        var handoffs = [(removed: UUID, replacement: UUID?)]()
+        store.onActiveSourceRemoved = { removed, replacement in handoffs.append((removed.id, replacement?.id)) }
+        hosts[0].sent = { _, request in hosts[0].reply(request, value: "[00:01]from S1") }
+        _ = try await store.lyric(for: item) // 池首 S1 答词
+        try store.disable(pool[1].id)
+        XCTAssertEqual(handoffs.map { $0.removed }, [pool[1].id]) // 最近播放源仍是 S2
+        XCTAssertEqual(handoffs.map { $0.replacement }, [pool[0].id])
+        try store.disable(pool[0].id)
+        XCTAssertEqual(handoffs.count, 1) // 答词的 S1 从未成为最近播放源
+    }
+
     #if canImport(CommonCrypto) && canImport(JavaScriptCore)
     func testImportedDocumentThroughNativeEngine() async throws {
         let file = try location(), store = MusicScriptStore(file: file, http: http())

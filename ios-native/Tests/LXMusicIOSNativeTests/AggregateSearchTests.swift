@@ -28,6 +28,19 @@ import XCTest
         XCTAssertEqual(MusicStation.aggregate.rawValue, "aggregate")
     }
 
+    func testHomeAndSearchMenusExposeMatchingStationActionsIncludingAppleMusic() {
+        let home = MusicStation.choices(includingAggregate: false)
+        XCTAssertEqual(home.compactMap(\.site), MusicSite.allCases)
+        XCTAssertFalse(home.contains(.aggregate))
+        XCTAssertEqual(home.map(\.switchActionTitle),
+                       ["切换到酷我", "切换到酷狗", "切换到QQ 音乐", "切换到网易云音乐", "切换到咪咕", "切换到Apple Music"])
+
+        let search = MusicStation.choices(includingAggregate: true)
+        XCTAssertEqual(search, [.aggregate] + home)
+        XCTAssertEqual(search.last, .am)
+        XCTAssertEqual(search.last?.switchActionTitle, "切换到Apple Music")
+    }
+
     // MARK: AC-021/AC-024 聚合页定界：检索为主体，无榜单/歌单分类
 
     func testAggregateStationPageScopeIsSearchOnly() {
