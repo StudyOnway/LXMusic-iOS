@@ -16,6 +16,13 @@ struct StreamingAudioMetadata: Equatable, Sendable {
 
     static let prefixLimit = 65_536
 
+    /// 文件头启发式的适用分流：本地文件与远程直链是完整来源，头部参数可靠；
+    /// 流式通道代理 URL（lx-stream://）指向持续增长中的文件，总长/平均码率
+    /// 不可靠 → 跳过（通道项参数由系统音轨取得）。
+    static func headerInspectionApplies(to url: URL) -> Bool {
+        url.scheme?.lowercased() != StreamingMediaChannel.scheme
+    }
+
     static func inspect(url: URL, duration: Double? = nil, session: URLSession = .shared) async throws -> Self {
         try Task.checkCancellation()
         if url.isFileURL {

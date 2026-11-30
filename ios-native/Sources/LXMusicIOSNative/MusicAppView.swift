@@ -117,7 +117,9 @@ final class MusicSession: ObservableObject {
                 .appendingPathComponent("LXMusicMedia", isDirectory: true)
                 .appendingPathComponent("Covers", isDirectory: true),
             resolve: { [scripts] item, quality in
-                let resolved = try await scripts.musicURLInfo(for: item, quality: quality, allowRotation: false)
+                // 下载意图（T6/FR-010）：am 走独立整文件准备（传统 M4A），与播放流互不等待。
+                let resolved = try await scripts.musicURLInfo(for: item, quality: quality, allowRotation: false,
+                                                              completeFile: true)
                 return (resolved.url, resolved.type)
             },
             quality: { [preferences] in preferences.downloadQuality },
@@ -531,6 +533,8 @@ final class MusicSession: ObservableObject {
         transition.cancel()
         recovery = MusicPlaybackRecovery()
         sourceFailures.reset() // 自动切歌落地即新的一次播放
+        // 与 landPlayback 相同的跳歌联动：上一曲已播完，取消其余仍在流式中的歌曲。
+        AppleMusicPlayback.shared.cancelStreaming(except: item.site == .am ? item.key : nil)
         playing = item
         playingQuality = resource.quality
         requestedQuality = preferences.playbackQuality
@@ -559,6 +563,9 @@ final class MusicSession: ObservableObject {
     }
 
     private func landPlayback(_ item: CatalogItem, url: URL, audioType: String?) {
+        // 跳歌/切歌（BR-005）：落地即取消其它仍在流式中的 am 歌曲（清理产物、不登记缓存）；
+        // 当前歌曲自身的预取流保留。静音扫描/文件头元数据对通道代理 URL 由分析器与引擎跳过。
+        AppleMusicPlayback.shared.cancelStreaming(except: item.site == .am ? item.key : nil)
         let position = resumePosition ?? 0
         if queue != pendingQueue { queue = pendingQueue }
         pending = nil
@@ -572,30 +579,35 @@ final class MusicSession: ObservableObject {
         saveResume(position: position)
     }
 
+    /// 播放中途致命失败（签名 URL 失效/网络中断/流 item 失败——引擎 onFailure 接入）：
+    /// 走既有恢复预算机（重取 1 次→跨站换源 1 次）；恢复落点从头播放（BR-006），
+    /// 恢复穷尽保留断点并明确报错（不静默吞错）。
     private func handlePlaybackFailure(_ message: String) {
         guard pending == nil, playbackRequested, let item = playing else { return }
-        resumePosition = playbackPosition
-        saveResume(position: playbackPosition)
-        if let action = recovery.next(isLocal: playingLocalURL != nil || item.key.hasPrefix("local:"),
-                                      isShared: item.fields["sharedPlaybackURL"] != nil,
-                                      allowSwitch: preferences.autoSwitchSource) {
-            urlCache.clear(item: item)
-            if action == .reload { play(item, in: queue, allowSourceSwitch: true) }
-            else {
-                cancelPreparation()
-                playTask?.cancel()
-                pendingQueue = queue
-                pending = item
-                playTask = Task {
-                    await switchSource(for: item, quality: requestedQuality ?? preferences.playbackQuality,
-                                       originalError: MusicScriptError(message))
-                }
-            }
+        let breakpoint = playbackPosition
+        saveResume(position: breakpoint)
+        let action = recovery.next(isLocal: playingLocalURL != nil || item.key.hasPrefix("local:"),
+                                   isShared: item.fields["sharedPlaybackURL"] != nil,
+                                   allowSwitch: preferences.autoSwitchSource)
+        resumePosition = MusicPlaybackRecovery.landingResume(breakpoint: breakpoint, action: action)
+        guard let action else {
+            let detail = item.fields["sharedPlaybackURL"] == nil
+                ? MusicPlaybackFailure.explain(message) : "分享链接可能已过期，请重新获取分享链接。"
+            reportPlaybackError("无法播放「\(item.title)」：\(detail)")
             return
         }
-        let detail = item.fields["sharedPlaybackURL"] == nil
-            ? MusicPlaybackFailure.explain(message) : "分享链接可能已过期，请重新获取分享链接。"
-        reportPlaybackError("无法播放「\(item.title)」：\(detail)")
+        urlCache.clear(item: item)
+        if action == .reload { play(item, in: queue, allowSourceSwitch: true) }
+        else {
+            cancelPreparation()
+            playTask?.cancel()
+            pendingQueue = queue
+            pending = item
+            playTask = Task {
+                await switchSource(for: item, quality: requestedQuality ?? preferences.playbackQuality,
+                                   originalError: MusicScriptError(message))
+            }
+        }
     }
 
     /// 停用/删除使用中源的播放联动（AC-007）：正在播放（含载入中）时，有接续源则清当前曲缓存直链
@@ -617,6 +629,7 @@ final class MusicSession: ObservableObject {
             playbackRequested = false
             playTask?.cancel()
             pending = nil
+            AppleMusicPlayback.shared.cancelStreaming(except: nil)
             player.stop()
             SystemAccessibilityAnnouncer().announce("没有其他启用音源，已停止播放")
             return

@@ -225,6 +225,8 @@ struct MusicSourceCheckResult: Identifiable {
                                                                                       quality: quality, backend: backend)
                             if resource.url.isFileURL {
                                 guard AppleMusicPlayback.contains(resource.url) else { throw MusicLibraryError.invalidAudio }
+                            } else if StreamingMediaChannel.fileURL(for: resource.url) != nil {
+                                // 流式通道代理 URL：resolve 返回即代表清单/密钥/首分片解密已成功。
                             } else if let probe { try await probe(resource.url) }
                             else { try await network.probe(resource.url) }
                         } else {

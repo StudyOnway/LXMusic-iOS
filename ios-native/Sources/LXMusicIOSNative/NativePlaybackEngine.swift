@@ -236,8 +236,20 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     }
 
     private func makePlayer(for item: QueueItem) -> AVPlayer {
-        let playerItem = AVPlayerItem(url: item.url)
-        playerItem.preferredForwardBufferDuration = item.url.isFileURL ? 0 : 10
+        // T3 流式通道：已注册的流式文件经自定义 scheme 走 AVAssetResourceLoader
+        // 供给（AVPlayer 侧 URL 宿主为不透明 token，真实路径不进 URL），
+        // 其余项保持既有直连行为；水位策略见 PlaybackStreamRoute.forwardBufferDuration。
+        let route = PlaybackStreamRoute.resolve(item.url)
+        let playerItem: AVPlayerItem
+        switch route {
+        case .proxied(let proxy):
+            let asset = AVURLAsset(url: proxy)
+            asset.resourceLoader.setDelegate(StreamingMediaResourceLoader.shared, queue: StreamingMediaResourceLoader.shared.queue)
+            playerItem = AVPlayerItem(asset: asset)
+        case .direct(let url):
+            playerItem = AVPlayerItem(url: url)
+        }
+        playerItem.preferredForwardBufferDuration = route.forwardBufferDuration
         playerItem.preferredPeakBitRate = 0
         let player = AVPlayer(playerItem: playerItem)
         player.automaticallyWaitsToMinimizeStalling = true
@@ -734,7 +746,9 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     private static func enrichAudioMetadata(_ metadata: PlaybackAudioDiagnostics, asset: AVAsset) async -> PlaybackAudioDiagnostics {
         var info = metadata
+        // 只跳过流式通道代理 URL（文件增长中，头部启发式不可靠）；本地文件与远程直链是完整来源，走 inspect 富化。
         guard !Task.isCancelled, let url = (asset as? AVURLAsset)?.url,
+              StreamingAudioMetadata.headerInspectionApplies(to: url),
               info.fileBytes == nil || info.estimatedBitRate == nil ||
                 (info.bitDepth == nil && !PlaybackAudioDiagnostics.isLossy(info.codec)) else { return info }
         let duration = try? await asset.load(.duration).seconds

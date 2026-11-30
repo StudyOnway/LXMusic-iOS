@@ -197,4 +197,14 @@ final class StreamingAudioMetadataTests: XCTestCase {
         XCTAssertNil(StreamingAudioMetadata.parse(wave(tag: 0xfffe, bits: 16, validBits: 24), totalBytes: nil).bitDepth)
         XCTAssertNil(StreamingAudioMetadata.parse(wave(tag: 0xfffe, bits: 32, validBits: 24, subtype: 6), totalBytes: nil).bitDepth)
     }
+
+    // MARK: - T9 守卫分流：文件头启发式适用于完整来源（本地文件、远程直链），
+    // 流式通道代理 URL（lx-stream://）指向持续增长中的文件 → 跳过。
+
+    func testHeaderInspectionRoutingDistinguishesFileHTTPSAndChannelProxyURLs() {
+        XCTAssertTrue(StreamingAudioMetadata.headerInspectionApplies(to: URL(fileURLWithPath: "/tmp/song.flac")))
+        XCTAssertTrue(StreamingAudioMetadata.headerInspectionApplies(to: URL(string: "https://audio.example/song.flac")!))
+        XCTAssertFalse(StreamingAudioMetadata.headerInspectionApplies(
+            to: URL(string: "lx-stream://1F3A9C2E-1111-2222-3333-444455556666/media")!))
+    }
 }

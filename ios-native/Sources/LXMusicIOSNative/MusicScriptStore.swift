@@ -365,7 +365,7 @@ import Combine
     /// 成功携带（用户请求档→回包协商档）降档信息。取消（停用/删除/用户停止）立即中断不降档不轮换。
     /// `startingFrom` 指定起试源（停用/删除最近播放源后的接续切换，AC-007）：按池序回绕轮换；
     /// 指定源不在池中则维持池序。
-    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false, completeFile: Bool = false) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
         if let loadError { throw MusicScriptError(loadError) }
         var pool = enabledScripts
         if let preferred, let index = pool.firstIndex(where: { $0.id == preferred.id }) {
@@ -395,8 +395,15 @@ import Combine
                                 guard !media.isHLS else { throw MusicScriptError("此歌曲没有可分享的播放链接。") }
                                 try await native.validateDirect(media)
                                 resource = .init(url: media.url, quality: media.quality)
+                            } else if completeFile {
+                                // 下载意图（T6/FR-010）：独立整文件准备产出传统 M4A（不共享、
+                                // 不等待在播流）；直连媒体返回远程 URL，由入库的下载分支拉取。
+                                resource = try await applePlayback.download(script: script, songID: item.key,
+                                    quality: tier, backend: native)
                             } else {
-                                resource = try await applePlayback.resolve(script: script, songID: item.key, quality: tier, backend: native)
+                                // 播放路径在首分片就绪时返回通道代理 URL，整曲后台续流。
+                                resource = try await applePlayback.resolve(script: script, songID: item.key,
+                                    quality: tier, backend: native)
                             }
                             reply = (resource.url.absoluteString, resource.quality, nil)
                         } else {
@@ -409,7 +416,10 @@ import Combine
                         // BR-003/T2/T3：取链结果双重闸——webURL 管 scheme/host/userinfo（既有文案），
                         // 增量闸接管裸域名/无资源/加密容器；musicUrl 失败即同源降档重试（FR-010），
                         // 不落缓存、不落地播放。歌词回包是文本，不参与 URL 闸门。
-                        if action == "musicUrl", !(native != nil && URL(string: reply.value).map(AppleMusicPlayback.contains) == true) {
+                        // 本机播放产物（会话缓存成品文件 URL、流式通道代理 URL）由 native 通道自证，不参与闸门。
+                        if action == "musicUrl", !(native != nil && URL(string: reply.value).map({
+                            AppleMusicPlayback.contains($0) || StreamingMediaChannel.fileURL(for: $0) != nil
+                        }) == true) {
                             _ = try MusicScript.webURL(reply.value)
                             try MusicLinkValidator.gate(reply.value)
                         }
@@ -458,18 +468,24 @@ import Combine
     /// 启用池轮换受 `allowRotation`（preferences.autoSwitchSource 总控）；
     /// `startingFrom` 接续切换起试源（停用/删除最近播放源后的播放联动，AC-007）；
     /// `negativeCache` 播放会话级（条目,音源）失败负缓存（FR-005/BR-003，T3，调用侧注入）。
-    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
-        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred, markAsUsed: markAsUsed, negativeCache: negativeCache, shareableOnly: shareableOnly)
+    func musicURLInfo(for item: CatalogItem, quality: String = "128k", allowRotation: Bool = true, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false, completeFile: Bool = false) async throws -> (url: URL, type: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+        let reply = try await resolve("musicUrl", item: item, quality: quality, allowRotation: allowRotation, startingFrom: preferred, markAsUsed: markAsUsed, negativeCache: negativeCache, shareableOnly: shareableOnly, completeFile: completeFile)
         return (try resolvedURL(reply.value), reply.type, reply.source, reply.downgrade)
     }
 
     /// 下载路径兼容包装：只需直链，不关心音质 type；固定池首源不轮换；同源降档链同样适用。
+    /// `completeFile`（T6）：am 走独立整文件准备（传统 M4A 成品文件 URL，不依赖/不等待
+    /// 播放流）；下载入库只接受已登记的完整产物。
     func musicURL(for item: CatalogItem, quality: String = "128k") async throws -> URL {
-        try resolvedURL(await resolve("musicUrl", item: item, quality: quality, allowRotation: false).value)
+        try resolvedURL(await resolve("musicUrl", item: item, quality: quality, allowRotation: false,
+                                      completeFile: true).value)
     }
 
     private func resolvedURL(_ value: String) throws -> URL {
-        if let url = URL(string: value), AppleMusicPlayback.contains(url) { return url }
+        if let url = URL(string: value) {
+            // 本机播放产物：会话缓存成品（真实文件 URL）与流式通道代理 URL。
+            if AppleMusicPlayback.contains(url) || StreamingMediaChannel.fileURL(for: url) != nil { return url }
+        }
         return try MusicScript.webURL(value)
     }
 

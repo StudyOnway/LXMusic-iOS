@@ -15,12 +15,25 @@ private actor ApplePreparationCounter {
         return url
     }
     private func fixture(_ counter: ApplePreparationCounter, delay: UInt64 = 50_000_000) -> AppleMusicPlayback.Prepare {
-        { _, _, quality, destination in
+        { _, _, quality, destination, _ in
             await counter.begin()
             try await Task.sleep(nanoseconds: delay)
             let fixture = AppleMusicPreparationTests.fixture()
             try fixture.media.write(to: destination)
             return .init(url: destination, quality: quality)
+        }
+    }
+    /// 下载入库闭包（T6）：真实 AppleMusicPreparation（非流式路径）+ 合成媒体，产出传统 M4A。
+    /// 音质固定为合成媒体声明的 320k（合成 codec 与请求档无关，仅验证整文件准备语义）。
+    private func downloadFixture() throws -> AppleMusicPlayback.DownloadPrepare {
+        let fixture = AppleMusicPreparationTests.fixture()
+        let media = fixture.media, manifest = fixture.manifest
+        let listURL = URL(string: "https://media.example/list.m3u8")!
+        return { _, _, _, destination in
+            try await AppleMusicPreparation.prepare(url: listURL, quality: "320k", destination: destination,
+                load: { _, range, _ in range.map { Data(media[$0]) } ?? manifest },
+                makeDecryptor: { _ in { Data($0.map { $0 ^ 0xff }) } })
+            return .init(url: destination, quality: "320k")
         }
     }
     private func awaitStart(_ counter: ApplePreparationCounter) async throws {
@@ -82,7 +95,8 @@ private actor ApplePreparationCounter {
 
     func testStoreNativePathBypassesURLOnlyScriptAndRejectsLateDisabledResult() async throws {
         let root = try directory(), script = try AppleMusicBackendTests.script(), counter = ApplePreparationCounter()
-        let playback = AppleMusicPlayback(directory: root.appendingPathComponent("cache"), prepare: fixture(counter))
+        let playback = AppleMusicPlayback(directory: root.appendingPathComponent("cache"), prepare: fixture(counter),
+                                          prepareDownload: try downloadFixture())
         let host = ScriptTestHost(); host.site = "am"; host.qualities = ["flac"]
         host.sent = { _, _ in XCTFail("Native Apple media should not lose fields through script musicUrl") }
         let store = MusicScriptStore(file: root.appendingPathComponent("scripts.json"), applePlayback: playback) { host }
@@ -91,8 +105,11 @@ private actor ApplePreparationCounter {
         let result = try await store.musicURLInfo(for: item, quality: "flac")
         XCTAssertTrue(AppleMusicPlayback.contains(result.url))
         XCTAssertEqual(result.source.id, script.id)
+        // T6：下载意图走独立整文件准备，返回已登记的传统 M4A 成品文件（与播放资源各自独立）
         let downloadURL = try await store.musicURL(for: item, quality: "flac")
-        XCTAssertEqual(downloadURL, result.url)
+        XCTAssertTrue(downloadURL.isFileURL)
+        XCTAssertTrue(AppleMusicPlayback.contains(downloadURL))
+        XCTAssertNotEqual(downloadURL.standardizedFileURL, result.url.standardizedFileURL)
         playback.invalidate()
         let task = Task { try await store.musicURLInfo(for: item, quality: "flac") }
         try await Task.sleep(nanoseconds: 10_000_000)
