@@ -22,7 +22,7 @@ private struct MusicSongActions: ViewModifier {
 
     private var inLibrary: Bool { library.contains(item) }
     private var downloadTitle: String? {
-        library.downloadTitle(for: item, quality: preferences.downloadQuality, fileAvailable: fileAvailable)
+        session.downloadTitle(for: item, fileAvailable: fileAvailable)
     }
 
     func body(content: Content) -> some View {

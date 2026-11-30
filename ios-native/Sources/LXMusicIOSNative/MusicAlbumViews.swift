@@ -411,13 +411,18 @@ struct MusicAlbumDetailScreen: View {
 
     @ViewBuilder private var overflowMenu: some View {
         Menu {
+            if album.site == .am && preferences.officialAppleMusic {
+                Button { session.openAppleMusicForDownload(album) } label: { Label("前往 Apple Music 下载", systemImage: "arrow.down.circle") }
+            }
             ForEach(menuActions, id: \.self) { action in
                 switch action {
                 case .add:
-                    Button { addTracks() } label: { Label(action.title, systemImage: "plus.circle") }
-                        .disabled(tracks.isEmpty)
+                    if album.site != .am || !preferences.officialAppleMusic {
+                        Button { addTracks() } label: { Label(action.title, systemImage: "plus.circle") }
+                            .disabled(tracks.isEmpty)
+                    }
                 case .resume:
-                    Button { addTracks() } label: { Label(action.title, systemImage: "arrow.down.circle") }
+                    Button { addTracks() } label: { Label(album.site == .am ? "通过音源继续添加" : action.title, systemImage: "arrow.down.circle") }
                 case .share:
                     Button { session.shareAlbum(album) } label: { Label(action.title, systemImage: "square.and.arrow.up") }
                 case .remove:

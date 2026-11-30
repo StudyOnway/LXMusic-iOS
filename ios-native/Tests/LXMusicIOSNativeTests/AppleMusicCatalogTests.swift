@@ -26,6 +26,15 @@ final class AppleMusicCatalogTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testDownloadPageUsesOnlyApplesHTTPSCatalogPage() {
+        let page = "https://music.apple.com/cn/album/sample/101?i=102"
+        let item = AppleMusicCatalog.item(["id": "102", "attributes": ["url": page]], kind: .song)
+        XCTAssertEqual(item.fields["appleMusicPage"], page)
+        for invalid in ["javascript:alert(1)", "https://music.apple.com.example/song/1", "https://music.apple.com@example.org/", "https://foo@music.apple.com/", "http://music.apple.com/", "https://music.apple.com:8080/"] {
+            XCTAssertNil(AppleMusicCatalog.musicPageURL(invalid))
+        }
+    }
+
     func testCatalogErrorPreservesCancellationAndOfflineState() {
         XCTAssertTrue(AppleMusicCatalog.catalogError(URLError(.cancelled)) is CancellationError)
         XCTAssertEqual(AppleMusicCatalog.catalogError(URLError(.notConnectedToInternet)) as? NativeCatalogError, .offline)

@@ -28,8 +28,26 @@ final class MusicLyricsExportTests: XCTestCase {
         }
     }
 
-    func testShareIncludesHeaderAndOriginalLinesWithoutTiming() {
-        XCTAssertEqual(LyricExport.shareText(item: song, lines: BuiltinLyrics.timedLines(from: raw)), "歌名 - 歌手\n原文")
+    func testCopyAndBothExportFormatsUseTheSameRecordingAndLineBreaks() throws {
+        let document = LyricLineCache.Entry("[ti:歌名]\\n[00:01.20]第<00:01.40>一句[00:02.30]第二句<br />[00:03][00:04]副歌")
+        let expected = "第一句\n第二句\n副歌\n副歌"
+        var copied = ""
+        LyricLineCopier(write: { copied = $0 }, announce: { _ in }).copy(document.lines)
+        XCTAssertEqual(copied, expected)
+        for format in LyricExport.allCases {
+            let url = try format.write(document, for: song)
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            XCTAssertEqual(url.lastPathComponent, "歌名 - 歌手.\(format.rawValue)")
+            let contents = try String(contentsOf: url, encoding: .utf8)
+            if format == .txt { XCTAssertEqual(contents, expected) }
+            else { XCTAssertEqual(contents, "[ti:歌名]\n[00:01.20]第<00:01.40>一句\n[00:02.30]第二句\n[00:03][00:04]副歌") }
+        }
+    }
+
+    func testPlainLyricsUseTheirOriginalBreaksAndDoNotInventTime() throws {
+        let document = LyricLineCache.Entry("第一句\r\n第二句\u{2028}第三句")
+        XCTAssertEqual(LyricExport.plainText(document.lines), "第一句\n第二句\n第三句")
+        XCTAssertThrowsError(try LyricExport.lrc.write(document, for: song))
     }
 
     func testUnlistedSongWritesExactRawTextWithoutCreatingEntry() throws {

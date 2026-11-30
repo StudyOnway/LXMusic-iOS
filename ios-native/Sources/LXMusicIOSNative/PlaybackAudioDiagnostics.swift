@@ -1,7 +1,26 @@
 import Foundation
+#if os(iOS)
+import MusicKit
+
+@available(iOS 16.0, *)
+extension AudioVariant {
+    var playbackQualityName: String? {
+        if #available(iOS 17.2, *), self == .spatialAudio { return "空间音频" }
+        switch self {
+        case .lossyStereo: return "有损立体声"
+        case .lossless: return "无损"
+        case .highResolutionLossless: return "高解析度无损"
+        case .dolbyAtmos: return "杜比全景声"
+        case .dolbyAudio: return "杜比音频"
+        default: return nil
+        }
+    }
+}
+#endif
 
 /// Measured stream metadata and the active session output; neither implies bit-perfect playback.
 struct PlaybackAudioDiagnostics: Equatable, Sendable {
+    var officialQuality: String?
     var codec: String?
     var sampleRate: Double?
     var bitDepth: Int?

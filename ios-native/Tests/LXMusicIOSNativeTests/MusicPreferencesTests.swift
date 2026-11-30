@@ -13,6 +13,23 @@ import Combine
         return defaults
     }
 
+    func testAppleMusicDefaultsToOfficialOnlyForOnlineCatalogSongsAndPersistsChoice() throws {
+        let defaults = try defaults()
+        let preferences = MusicPreferences(defaults: defaults)
+        var song = CatalogItem(site: .am, kind: .song, key: "123", title: "A")
+        XCTAssertTrue(preferences.usesOfficialPlayback(for: song))
+        for other in [CatalogItem(site: .am, kind: .album, key: "123", title: "A"),
+                      CatalogItem(site: .am, kind: .song, key: "local:123", title: "A"),
+                      CatalogItem(site: .tx, kind: .song, key: "123", title: "A")] {
+            XCTAssertFalse(preferences.usesOfficialPlayback(for: other))
+        }
+        preferences.officialAppleMusic = false
+        XCTAssertFalse(MusicPreferences(defaults: defaults).usesOfficialPlayback(for: song))
+        preferences.officialAppleMusic = true
+        song.fields["sharedPlaybackURL"] = "https://example.invalid/song"
+        XCTAssertFalse(preferences.usesOfficialPlayback(for: song))
+    }
+
     func testNaturalTransitionDefaultsOnAndPersistsUserChoice() throws {
         let defaults = try defaults()
         let preferences = MusicPreferences(defaults: defaults)

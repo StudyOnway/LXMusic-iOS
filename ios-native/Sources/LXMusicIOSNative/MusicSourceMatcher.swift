@@ -59,6 +59,17 @@ enum MusicSourceMatcher {
         return titleMatches.first { artistsOverlap($0.subtitle, subtitle) } ?? titleMatches.first
     }
 
+    static func lyricMatch(_ candidates: [CatalogItem], for item: CatalogItem) -> CatalogItem? {
+        let title = normalized(item.title), artist = normalized(item.subtitle)
+        let isrc = item.fields["isrc"]?.uppercased()
+        return candidates.first { candidate in
+            guard candidate.kind == .song, candidate.site != .am else { return false }
+            if let original = durationSeconds(item), let other = durationSeconds(candidate), abs(original - other) > durationTolerance { return false }
+            if let isrc, !isrc.isEmpty, let other = candidate.fields["isrc"], !other.isEmpty { return isrc == other.uppercased() }
+            return !artist.isEmpty && normalized(candidate.title) == title && normalized(candidate.subtitle) == artist
+        }
+    }
+
     // MARK: - 标题：版本括注剥离与类别
 
     /// 剥除含版本标记的括注段后的归一化标题，用于跨站点标题比对。

@@ -7,10 +7,13 @@ import MusicKit
 #endif
 
 enum AppleMusicCatalogError: Error, LocalizedError, Equatable {
+    case subscriptionRequired, songUnavailable
     case authorizationRequired, accessDenied, configurationRequired, tokenUnavailable, signInRequired, privacyRequired
 
     var errorDescription: String? {
         switch self {
+        case .subscriptionRequired: "当前 Apple Music 账号没有完整歌曲播放权限。"
+        case .songUnavailable: "这首歌在当前 Apple Music 账号的地区不可播放。"
         case .authorizationRequired: "请授权访问 Apple Music。"
         case .accessDenied: "Apple Music 访问未获允许，请在系统设置中开启。"
         case .configurationRequired: "Apple Music 服务配置或开发者凭据无效。"
@@ -22,6 +25,31 @@ enum AppleMusicCatalogError: Error, LocalizedError, Equatable {
 }
 
 enum AppleMusicAccess {
+    #if canImport(MusicKit) && os(iOS)
+    static func canPlayCatalog() async throws -> Bool {
+        switch MusicAuthorization.currentStatus {
+        case .authorized: break
+        case .notDetermined: throw AppleMusicCatalogError.authorizationRequired
+        default: throw AppleMusicCatalogError.accessDenied
+        }
+        do { return try await MusicSubscription.current.canPlayCatalogContent }
+        catch { throw AppleMusicCatalog.catalogError(error) }
+    }
+
+    static func playableSong(id: String) async throws -> Song {
+        guard try await canPlayCatalog() else { throw AppleMusicCatalogError.subscriptionRequired }
+        try Task.checkCancellation()
+        let request = MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(id))
+        let response: MusicCatalogResourceResponse<Song>
+        do { response = try await request.response() }
+        catch { throw AppleMusicCatalog.catalogError(error) }
+        guard let song = response.items.first, song.playParameters != nil else {
+            throw AppleMusicCatalogError.songUnavailable
+        }
+        return song
+    }
+    #endif
+
     static var isAuthorized: Bool {
         #if canImport(MusicKit)
         MusicAuthorization.currentStatus == .authorized
@@ -380,6 +408,12 @@ struct AppleMusicCatalog: Sendable {
         return NativeCatalogError.unavailable
     }
 
+    static func musicPageURL(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw), url.scheme == "https", url.host == "music.apple.com",
+              url.user == nil, url.password == nil, url.port == nil else { return nil }
+        return url
+    }
+
     static func item(_ row: CatalogRow, kind: CatalogKind) -> CatalogItem {
         let attributes = row["attributes"] as? CatalogRow ?? [:]
         let artist = (row.at("relationships.artists.data") as? [CatalogRow])?.first
@@ -389,6 +423,7 @@ struct AppleMusicCatalog: Sendable {
             let value = attributes.text(key)
             if !value.isEmpty { fields[key] = value }
         }
+        fields["appleMusicPage"] = musicPageURL(attributes.text("url"))?.absoluteString
         fields["publishTime"] = attributes.text("releaseDate")
         fields["artistId"] = artist?.text("id")
         fields["albumId"] = album?.text("id")

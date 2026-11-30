@@ -156,6 +156,26 @@ final class BuiltinLyricsTests: XCTestCase {
         await expectError(NativeCatalogError.unsupported, noRequest, CatalogItem(site: .wy, kind: .album, key: "123", title: ""))
     }
 
+    func testAppleMusicLyricsOnlyUseTheMatchingRecording() async throws {
+        let recording = CatalogItem(site: .am, kind: .song, key: "apple-id", title: "Sample", subtitle: "Artist", fields: ["duration": "60"])
+        let source = BuiltinLyrics { request in
+            if request.url?.path.contains("search") == true {
+                return try reply(request, #"{"code":200,"result":{"songs":[{"name":"Sample","ar":[{"name":"Cover"}],"id":1,"dt":60000},{"name":"Sample","ar":[{"name":"Artist"}],"id":2,"dt":92000},{"name":"Sample","ar":[{"name":"Artist"}],"id":3,"dt":61000}]}}"#)
+            }
+            XCTAssertEqual(param(request, "id"), "3")
+            return try reply(request, #"{"code":200,"lrc":{"lyric":"[00:01]First\n[00:02]Second"}}"#)
+        }
+        let raw = try await source.lyric(for: recording)
+        XCTAssertEqual(BuiltinLyrics.timedLines(from: raw).map(\.text), ["First", "Second"])
+    }
+
+    func testLiveAppleMusicLyricMatch() async throws {
+        guard ProcessInfo.processInfo.environment["LX_LIVE_LYRICS"] == "1" else { throw XCTSkip("Enable the online lyrics probe") }
+        let item = CatalogItem(site: .am, kind: .song, key: "am-probe", title: "海阔天空", subtitle: "Beyond", fields: ["duration": "326"])
+        let raw = try await BuiltinLyrics().lyric(for: item)
+        XCTAssertGreaterThan(BuiltinLyrics.timedLines(from: raw).filter { $0.time != nil }.count, 5)
+    }
+
     func testLiveProviderLyrics() async throws {
         guard ProcessInfo.processInfo.environment["LX_LIVE_LYRICS"] == "1" else { throw XCTSkip("Set LX_LIVE_LYRICS=1 for the five-site network probe.") }
         let items = [song(.kw, "1564837"), song(.kg, "B3A52A7A958BF0AED0EBFBA2E9A818B7"), song(.tx, "0039MnYb0qxYhV"),

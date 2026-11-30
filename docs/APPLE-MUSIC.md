@@ -1,6 +1,6 @@
 # Apple Music 目录接入
 
-原生适配使用 Apple 官方 MusicKit 的 `MusicDataRequest`，由系统生成开发者令牌。应用仅请求公开目录元数据，不读取个人资料库，不提供 Apple Music 订阅播放，不把预览音频或 DRM 播放参数交给现有播放器。
+原生适配使用 Apple 官方 MusicKit 的 `MusicDataRequest`，由系统生成开发者令牌。应用通过 `MusicSubscription.current.canPlayCatalogContent` 查询系统账号的完整曲目播放权限，通过 `ApplicationMusicPlayer` 在应用内播放。
 
 ## 配置
 
@@ -32,11 +32,11 @@ Apple 的自动令牌配置文档将 MusicKit 描述为关联 Bundle ID 的运�
 
 ## 播放职责
 
-2026-11-29 起，匹配 IQON/ikun 配置的音源另有原生完整媒体准备路径，已验证真实服务返回的 ALAC/AAC 完整文件；下段的声明与 URL-only 描述保留作为目录最初接入时的边界，当前播放实现见 [原生媒体准备](APPLE-MUSIC-PLAYBACK.md)。MusicKit 本身仍只负责目录。
+2026-11-29 起，匹配 IQON/ikun 配置的音源另有原生完整媒体准备路径，已验证真实服务返回的 ALAC/AAC 完整文件；下段的声明与 URL-only 描述保留作为目录最初接入时的边界，当前播放实现见 [原生媒体准备](APPLE-MUSIC-PLAYBACK.md)。选择「已选音源」时使用该路径。
 
 `am` 是本应用新增的目录站点标识。自定义源只有声明并实现对应 source/action 才能直接解析某站点；运行时现已接纳 LX 及已适配 Ceru v1 脚本明确声明的 `am`，不自动给未声明的源添加能力。目录请求成功不表示已导入的脚本能解析 Apple Music ID；既有跨站匹配设置和错误处理继续由应用播放层决定。当前两份 ikun v27 脚本均未声明 `am`，线上 Apple 播放未通过验收，详见 `SOURCE-COMPATIBILITY.md`。Apple 目录的预览链接不作为完整歌曲。
 
-Apple 公共目录 API 的 `hasLyrics` 不提供歌词正文。本适配明确返回无内置歌词，继续沿用应用已有歌词回退链路。
+Apple Music 曲目的逐行歌词优先使用已保存或音源返回的原文。需要跨站补词时，依次查询网易云、QQ 音乐和酷我，按录音标识或歌名及歌手匹配，双方时长已知时容差为 3 秒。播放、复制与导出使用同一份歌词。
 
 ## 验证边界
 

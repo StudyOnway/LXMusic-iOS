@@ -1,7 +1,21 @@
 import XCTest
+#if os(iOS)
+import MusicKit
+#endif
 @testable import LXMusicIOSNative
 
 final class PlaybackAudioDiagnosticsTests: XCTestCase {
+    #if os(iOS)
+    @available(iOS 16.0, *)
+    func testOfficialQualityUsesActiveVariantWithoutInventingBitRate() {
+        XCTAssertEqual(AudioVariant.lossyStereo.playbackQualityName, "有损立体声")
+        XCTAssertEqual(AudioVariant.lossless.playbackQualityName, "无损")
+        XCTAssertEqual(AudioVariant.highResolutionLossless.playbackQualityName, "高解析度无损")
+        XCTAssertEqual(AudioVariant.dolbyAtmos.playbackQualityName, "杜比全景声")
+        XCTAssertNil(PlaybackAudioDiagnostics().officialQuality)
+    }
+    #endif
+
     func testFileSizeKeepsActualTotalAndDoesNotInventUnknownSize() {
         XCTAssertEqual(PlaybackAudioDiagnostics(fileBytes: 2_000_042).fileBytes, 2_000_042)
         XCTAssertNil(PlaybackAudioDiagnostics().fileBytes)

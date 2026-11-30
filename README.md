@@ -21,7 +21,7 @@
 
 各站点接口、音源能力和设备解码支持会影响实际可用功能。音源声明的质量档位不等于实际输出质量。
 
-播放过渡的实现与验证边界见 [播放行为说明](docs/PLAYBACK-TRANSITIONS.md)。Apple Music 目录使用官方 MusicKit，签名 App ID 需启用对应服务；配置、范围和真机验证边界见 [Apple Music 接入](docs/APPLE-MUSIC.md)。目录接入不代表用户脚本支持 Apple 歌曲直接播放，聆澜与 ikun 的核对结果见 [音源支持调研](docs/SOURCE-COMPATIBILITY.md)。汽水目录仍处于 [数据调研](docs/CATALOG-RESEARCH.md) 阶段。
+播放过渡的实现与验证边界见 [播放行为说明](docs/PLAYBACK-TRANSITIONS.md)。Apple Music 目录与默认的订阅播放使用官方 MusicKit，可在「设置 → 音源」切换为已选音源。签名 App ID 需启用对应服务，配置、范围和真机验证边界见 [Apple Music 接入](docs/APPLE-MUSIC.md)。目录接入不代表用户脚本支持 Apple 歌曲直接播放，聆澜与 ikun 的核对结果见 [音源支持调研](docs/SOURCE-COMPATIBILITY.md)。汽水目录仍处于 [数据调研](docs/CATALOG-RESEARCH.md) 阶段。
 
 ## 获取与构建
 

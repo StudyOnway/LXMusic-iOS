@@ -23,7 +23,11 @@ struct LyricLineCopier {
     #endif
 
     func copyLine(_ line: BuiltinLyrics.LyricLine) {
-        write(line.text)
+        copy([line])
+    }
+
+    func copy(_ lines: [BuiltinLyrics.LyricLine]) {
+        write(LyricExport.plainText(lines))
         announce(Self.announcement)
     }
 }
@@ -168,8 +172,8 @@ struct LyricsSheet: View {
     /// 播放进度插值（字级点亮驱动）：随 player.$position 逐拍更新。
     @State private var playbackPosition: Double = 0
     @State private var loadedItemID: String?
-    @State private var sharing: LyricShare?
-    @State private var downloading = false
+    @State private var sharing: LyricExportFile?
+    @State private var document: LyricLineCache.Entry?
     @State private var downloadError: String?
     @AccessibilityFocusState private var focusedLyric: Int?
     @AccessibilityFocusState private var focusedTranslation: Int?
@@ -190,8 +194,13 @@ struct LyricsSheet: View {
         .navigationBarTitleDisplayMode(.inline)
         // 右上角更多菜单容器（T7）：现有歌词校准迁入；分享/下载歌词由后续任务叠加。
         .toolbar { ToolbarItem(placement: .navigationBarTrailing) { optionsMenu } }
-        .sheet(item: $sharing) { LyricsActivityShare(item: $0) }
-        .alert("下载歌词失败", isPresented: Binding(get: { downloadError != nil }, set: { if !$0 { downloadError = nil } })) {
+        .sheet(item: $sharing) { file in
+            Group {
+                if file.saveToFiles { LyricsSavePicker(url: file.url) }
+                else { MusicAudioFileShare(url: file.url) }
+            }.onDisappear { try? FileManager.default.removeItem(at: file.url.deletingLastPathComponent()) }
+        }
+        .alert("导出歌词失败", isPresented: Binding(get: { downloadError != nil }, set: { if !$0 { downloadError = nil } })) {
             Button("好", role: .cancel) { downloadError = nil }
         } message: { Text(downloadError ?? "") }
         .accessibilityElement(children: .contain)
@@ -221,30 +230,35 @@ struct LyricsSheet: View {
                     session.lyricOffsetSeconds = LyricCalibration.reset(session.lyricOffsetSeconds)
                 }
             }
-            Button("分享歌词") {
-                sharing = .text(LyricExport.shareText(item: currentItem, lines: lyricLines))
-            }.disabled(lyricLines.isEmpty)
-            Button(downloading ? "正在下载歌词" : "下载歌词") {
-                let item = currentItem
-                downloading = true
-                Task {
-                    defer { downloading = false }
-                    do {
-                        let raw = try await session.lyrics(item)
-                        sharing = .file(try session.library.saveLyrics(for: item, text: raw))
-                        copier.announce("已下载歌词")
-                    } catch {
-                        downloadError = "\(item.site.title)：\(error.localizedDescription)"
-                        copier.announce(downloadError!)
-                    }
-                }
-            }.disabled(lyricLines.isEmpty || downloading)
+            Button("复制全部歌词") { copier.copy(lyricLines) }
+                .disabled(loadedItemID != currentItem.id || lyricLines.isEmpty)
+            Menu("分享歌词") { formatButtons(saveToFiles: false) }
+                .disabled(loadedItemID != currentItem.id || lyricLines.isEmpty)
+            Menu("下载歌词") { formatButtons(saveToFiles: true) }
+                .disabled(loadedItemID != currentItem.id || lyricLines.isEmpty)
             Button("定位当前歌词") { followsPlayback = true; scrollRequest += 1 }
         } label: {
             Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44)
         }
         .accessibilityLabel("歌词选项")
         .accessibilityValue(LyricCalibration.displayText(session.lyricOffsetSeconds))
+    }
+
+    @ViewBuilder private func formatButtons(saveToFiles: Bool) -> some View {
+        ForEach(LyricExport.allCases, id: \.self) { format in
+            Button(format.rawValue.uppercased()) {
+                guard let document, loadedItemID == currentItem.id else { return }
+                do {
+                    if saveToFiles && format == .lrc {
+                        try session.library.saveLyrics(for: currentItem, text: document.raw)
+                    }
+                    sharing = LyricExportFile(url: try format.write(document, for: currentItem), saveToFiles: saveToFiles)
+                } catch {
+                    downloadError = error.localizedDescription
+                    copier.announce(error.localizedDescription)
+                }
+            }.disabled(format == .lrc && !lyricLines.contains { $0.time != nil })
+        }
     }
 
     // MARK: 装配（打开/切歌/校准变化）
@@ -254,6 +268,7 @@ struct LyricsSheet: View {
         // 打开/切歌/校准变化即加载歌词；先清空旧行让滚动基线归零。
         // 校准沿用缓存行，不清空当前列表与焦点；真正切歌才显示载入占位。
         if loadedItemID != item.id {
+            document = nil
             lyricLines = []; timeline = LyricPlaybackTimeline([]); currentLyricIndex = nil
             lyricsUnavailable = false; followsPlayback = true
             karaokeTimeline = nil
@@ -261,10 +276,12 @@ struct LyricsSheet: View {
             translations = LyricTranslations(originals: 0)
 
         }
-        let lines = await session.lyricLines(for: item)
+        let loaded = await session.lyricDocument(for: item)
         guard !Task.isCancelled else { return }
         loadedItemID = item.id
-        if let lines, !lines.isEmpty {
+        document = loaded
+        if let loaded {
+            let lines = LyricSource.applying(offset: session.lyricOffsetSeconds, to: loaded.lines)
             lyricLines = lines; timeline = LyricPlaybackTimeline(lines)
             currentLyricIndex = followsCurrentSong ? timeline.index(at: player.position) : nil
             lyricsUnavailable = false
@@ -289,6 +306,7 @@ struct LyricsSheet: View {
             guard !Task.isCancelled else { return }
             await loadTranslations(item, lines)
         } else {
+            document = nil
             lyricLines = []; timeline = LyricPlaybackTimeline([]); currentLyricIndex = nil
             translations = LyricTranslations(originals: 0)
             lyricsUnavailable = true

@@ -55,7 +55,7 @@ import SwiftUI
                     ForEach(MusicQuality.values, id: \.self) { Text(MusicQuality.displayName($0)).tag($0) }
                 }
             } header: {
-                Text("音质")
+                Text("音源音质")
             }
 
             Section {
@@ -78,6 +78,18 @@ import SwiftUI
             }
 
             Section("音源") {
+                Picker("Apple Music 播放来源", selection: $preferences.officialAppleMusic) {
+                    Text("Apple Music 官方").tag(true)
+                    Text("已选音源").tag(false)
+                }
+                if preferences.officialAppleMusic {
+                    HStack {
+                        Text("官方音质设置")
+                        Spacer()
+                        Text("系统设置 → App → 音乐 → 音频质量").foregroundStyle(.secondary)
+                    }.accessibilityElement(children: .combine)
+                    MusicAppleCatalogAccess(site: .am) { AppleMusicSubscriptionRow() }
+                }
                 // BR-008（T1）：updateAlert 呈现门控，默认开。
                 Toggle("自动更新音源", isOn: $preferences.allowSourceUpdateAlert)
             }
@@ -113,6 +125,33 @@ import SwiftUI
         } message: {
             Text("这会删除所有缓存的在线播放链接，下次播放会重新获取。")
         }
+    }
+}
+
+private struct AppleMusicSubscriptionRow: View {
+    @State private var status = "查询"
+    @State private var checking: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            checking = Task {
+                let result: String
+                do { result = try await AppleMusicAccess.canPlayCatalog() ? "可播放完整曲目" : "无完整播放权限" }
+                catch { result = error.localizedDescription }
+                guard !Task.isCancelled else { return }
+                status = result
+                checking = nil
+                SystemAccessibilityAnnouncer().announce(result)
+            }
+        } label: {
+            HStack {
+                Text("订阅播放权限")
+                Spacer()
+                Text(checking == nil ? status : "查询中").foregroundStyle(.secondary)
+            }
+        }
+        .disabled(checking != nil)
+        .onDisappear { checking?.cancel(); checking = nil }
     }
 }
 #endif

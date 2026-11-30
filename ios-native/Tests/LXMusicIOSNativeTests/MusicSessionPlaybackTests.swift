@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import XCTest
+import MusicKit
 @testable import LXMusicIOSNative
 
 @MainActor
@@ -13,6 +14,51 @@ final class MusicSessionPlaybackTests: XCTestCase {
 
     private func song(_ key: String) -> CatalogItem {
         CatalogItem(site: .tx, kind: .song, key: key, title: key)
+    }
+
+    func testLateOfficialLookupCannotReportAnErrorOverNewTrack() async throws {
+        let defaults = try defaults()
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "mp3", subdirectory: "Fixtures"))
+        let started = expectation(description: "Official lookup started")
+        var wait: CheckedContinuation<Song, any Error>?
+        let session = MusicSession(resumeDefaults: defaults, preferencesDefaults: defaults, loadOfficialSong: { _ in
+            try await withCheckedThrowingContinuation { wait = $0; started.fulfill() }
+        }, loadPlaybackResource: { _, _ in .init(url: url) })
+        defer { session.pausePlayback(); session.player.stop() }
+        let songs = [CatalogItem(site: .am, kind: .song, key: "123", title: "A"), song("B")]
+        session.play(songs[0], in: songs)
+        await fulfillment(of: [started], timeout: 2)
+        session.play(songs[1], in: songs)
+        wait?.resume(throwing: AppleMusicCatalogError.subscriptionRequired)
+        for _ in 0..<100 where session.pending != nil { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(session.playing?.id, songs[1].id)
+        XCTAssertNil(session.playbackError)
+    }
+
+    func testOfficialFailureDoesNotTryScriptsAndManualSelectionUsesScript() async throws {
+        let defaults = try defaults()
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "mp3", subdirectory: "Fixtures"))
+        var officialRequests = 0, sourceRequests = 0
+        let session = MusicSession(resumeDefaults: defaults, preferencesDefaults: defaults, loadOfficialSong: { _ in
+            officialRequests += 1
+            throw AppleMusicCatalogError.subscriptionRequired
+        }, loadPlaybackResource: { _, _ in
+            sourceRequests += 1
+            return .init(url: url)
+        })
+        defer { session.pausePlayback(); session.player.stop() }
+        let item = CatalogItem(site: .am, kind: .song, key: "123", title: "A")
+        session.play(item, in: [item])
+        for _ in 0..<100 where session.pending != nil { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(officialRequests, 1)
+        XCTAssertEqual(sourceRequests, 0)
+        XCTAssertTrue(session.playbackError?.contains("播放权限") == true)
+        session.preferences.officialAppleMusic = false
+        session.play(item, in: [item])
+        for _ in 0..<100 where session.pending != nil { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(officialRequests, 1)
+        XCTAssertEqual(sourceRequests, 1)
+        XCTAssertEqual(session.playing?.id, item.id)
     }
 
     func testCrossfadeWithoutNaturalTransitionKeepsQueueAndIncomingClock() async throws {

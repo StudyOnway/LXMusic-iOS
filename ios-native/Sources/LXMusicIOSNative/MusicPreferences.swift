@@ -50,6 +50,17 @@ enum MusicQuality {
     #if canImport(Combine)
     @Published
     #endif
+    var officialAppleMusic: Bool {
+        didSet { defaults.set(officialAppleMusic, forKey: "music.officialAppleMusic") }
+    }
+
+    func usesOfficialPlayback(for item: CatalogItem) -> Bool {
+        officialAppleMusic && item.site == .am && item.kind == .song && !item.key.hasPrefix("local:") && item.fields["sharedPlaybackURL"] == nil
+    }
+
+    #if canImport(Combine)
+    @Published
+    #endif
     var playbackQuality: String {
         didSet {
             if !MusicQuality.values.contains(playbackQuality) { playbackQuality = "128k" }
@@ -188,6 +199,7 @@ enum MusicQuality {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        officialAppleMusic = defaults.object(forKey: "music.officialAppleMusic") as? Bool ?? true
         naturalTransition = defaults.object(forKey: "music.naturalTransition") as? Bool ?? true
         skipSilence = defaults.object(forKey: "music.skipSilence") as? Bool ?? false
         crossfade = defaults.object(forKey: "music.crossfade") as? Bool ?? false

@@ -33,9 +33,26 @@ struct BuiltinLyrics: Sendable {
         case .tx: try await qq(item.fields["songmid"] ?? item.key)
         case .wy: try await netease(item.key)
         case .mg: try await migu(item)
-        case .am: throw BuiltinLyricsError.noLyrics
+        case .am: try await matchingLyrics(for: item)
         }
         return try Self.checkedText(text)
+    }
+
+    private func matchingLyrics(for item: CatalogItem) async throws -> String {
+        guard !MusicSourceMatcher.normalized(item.title).isEmpty, !MusicSourceMatcher.normalized(item.subtitle).isEmpty else {
+            throw BuiltinLyricsError.noLyrics
+        }
+        for site in [MusicSite.wy, .tx, .kw] {
+            try Task.checkCancellation()
+            do {
+                let songs = try await catalog.search(MusicSourceMatcher.searchQuery(for: item), site: site, kind: .song)
+                guard let song = MusicSourceMatcher.lyricMatch(songs, for: item) else { continue }
+                let raw = try await lyric(for: song)
+                if !Self.timedLines(from: raw).isEmpty { return raw }
+            } catch is CancellationError { throw CancellationError() }
+            catch { try Task.checkCancellation() }
+        }
+        throw BuiltinLyricsError.noLyrics
     }
 
     /// 字级歌词原文（FR-033 原生直连，实测取证 2026-11-22）：网易 yrc 明文直连（POST
@@ -303,6 +320,11 @@ struct BuiltinLyrics: Sendable {
     private static let offsetTag = try! NSRegularExpression(pattern: #"\[offset:([+-]?\d+)\]"#, options: .caseInsensitive)
     private static let lineTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
 
+    static func normalizedLineBreaks(_ text: String) -> String {
+        text.replacingOccurrences(of: #"\\r\\n|\\[nr]|<br\s*/?>|\R"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"(?<=[^\s\]])[\t ]*(?=\[\d+:\d+(?:[.:]\d+)?\])"#, with: "\n", options: .regularExpression)
+    }
+
     /// 把整段歌词文本解析为歌词行（播放页同步歌词与歌词页共用）：
     /// - 行首连续的 LRC 标签被剥掉只留文本：时间标签 `[分:秒(.小数)]` 逐个生效——多时间标签行
     ///   展开为多行同文本（上游 lrc-file-parser 2.5.0 语义），元数据标签 `[ti:…]` 仅剥离；
@@ -319,7 +341,7 @@ struct BuiltinLyrics: Sendable {
     /// - 时间行按时间稳定排序，无时间戳行保持原顺序附在末尾；
     ///   空文本行（含纯时间戳的间奏行）不保留。
     static func timedLines(from text: String) -> [LyricLine] {
-        let normalized = repairedLegacyTimestamps(text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n"))
+        let normalized = repairedLegacyTimestamps(normalizedLineBreaks(text))
         let offset = offsetTag.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized))
             .flatMap { match in Range(match.range(at: 1), in: normalized) }
             .flatMap { Double(normalized[$0]).map { $0 / 1_000 } } ?? 0 // 毫秒 → 秒；正=提前（减法应用）
@@ -340,7 +362,8 @@ struct BuiltinLyrics: Sendable {
                 }
                 rest = rest[rest.index(after: end)...]
             }
-            let content = rest.trimmingCharacters(in: lineTrim)
+            let content = rest.replacingOccurrences(of: #"<\d+:\d+(?:[.:]\d+)?>"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: lineTrim)
             guard !content.isEmpty else { continue }
             if times.isEmpty {
                 lines.append(LyricLine(time: nil, text: content))

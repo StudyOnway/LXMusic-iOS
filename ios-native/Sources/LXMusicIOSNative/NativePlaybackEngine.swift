@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import AVFoundation
+@preconcurrency import MusicKit
 import Foundation
 
 /// Own the observations with their player so releasing an engine also stops callbacks and audio.
@@ -82,7 +83,11 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     var onInterruptionEnded: ((Bool) -> Void)?
     var canTransition: ((String) -> Bool)?
     var onTransition: ((String) -> Void)?
-    var needsReload: Bool { player == nil || player?.currentItem?.status == .failed }
+    private var officialSong: Song?
+    private var officialQueueInstalled = false
+    private var officialTask: Task<Void, Never>?
+    var usesOfficialPlayer: Bool { officialSong != nil }
+    var needsReload: Bool { usesOfficialPlayer ? state == .failed : player == nil || player?.currentItem?.status == .failed }
     private var generation = UUID()
     private var wantsPlayback = false
     private var preparingAudio = false
@@ -357,6 +362,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     private func play(at index: Int, continuingPrepared: Bool) {
         guard queue.indices.contains(index) else { return }
         let startupBeganAt = ProcessInfo.processInfo.systemUptime
+        stopOfficial()
         currentIndex = index
         let item = queue[index]
         observations.remove()
@@ -491,6 +497,10 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         resumeAfterInterruption = false
         wantsPlayback = false
         if fadeTask != nil { cancelPrepared() }
+        if usesOfficialPlayer {
+            officialTask?.cancel()
+            ApplicationMusicPlayer.shared.pause()
+        }
         player?.pause()
         state = .paused
         emit()
@@ -499,6 +509,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     func resume() {
         wantsPlayback = true
         if interrupted { resumeAfterInterruption = true; return }
+        if let song = officialSong { startOfficial(song); return }
         if needsReload, let currentIndex {
             pendingSeek = pendingSeek ?? position
             play(at: currentIndex)
@@ -511,6 +522,15 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     func seek(_ seconds: Double) {
         guard duration > 0, seconds.isFinite else { return }
+        if usesOfficialPlayer {
+            position = min(duration, max(0, seconds))
+            if officialQueueInstalled, ApplicationMusicPlayer.shared.isPreparedToPlay {
+                pendingSeek = nil
+                ApplicationMusicPlayer.shared.playbackTime = position
+            } else { pendingSeek = position }
+            emit()
+            return
+        }
         cancelPrepared()
         manualSeek = true
         startingSeek = false
@@ -542,6 +562,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     }
 
     func stop(preservingPreparation: Bool = false) {
+        stopOfficial()
         resumeAfterInterruption = false
         if !preservingPreparation || fadeTask != nil { cancelPrepared() }
         generation = UUID()
@@ -561,6 +582,108 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         silencePending = false
         audioBounds = nil
         emit()
+    }
+
+    // MARK: Apple Music 订阅播放
+
+    func playOfficial(_ song: Song) {
+        let offset = pendingSeek
+        stop()
+        currentIndex = nil
+        queue = []
+        activeStreamRoute = nil
+        officialSong = song
+        wantsPlayback = true
+        duration = song.duration ?? 0
+        pendingSeek = offset
+        position = offset ?? 0
+        startOfficial(song)
+    }
+
+    private func stopOfficial() {
+        guard usesOfficialPlayer else { return }
+        officialTask?.cancel()
+        ApplicationMusicPlayer.shared.stop()
+        officialSong = nil
+        officialQueueInstalled = false
+    }
+
+    private func startOfficial(_ song: Song) {
+        let previous = officialTask
+        previous?.cancel()
+        let token = generation
+        let music = ApplicationMusicPlayer.shared
+        state = .buffering
+        emit()
+        officialTask = Task { [weak self] in
+            // MusicKit 播放器是共享实例，等旧 play() 返回后再操作下一首的队列。
+            await previous?.value
+            guard !Task.isCancelled, self?.generation == token else { return }
+            do {
+                if self?.officialQueueInstalled == false {
+                    music.queue = .init(for: [song])
+                    music.state.repeatMode = MusicPlayer.RepeatMode.none
+                    music.state.shuffleMode = MusicPlayer.ShuffleMode.off
+                    self?.officialQueueInstalled = true
+                }
+                if !music.isPreparedToPlay { try await music.prepareToPlay() }
+                try Task.checkCancellation()
+                if let offset = self?.pendingSeek {
+                    music.playbackTime = max(0, min(song.duration ?? offset, offset))
+                    self?.pendingSeek = nil
+                }
+                try await music.play()
+                if Task.isCancelled { music.pause(); return }
+                let started = ProcessInfo.processInfo.systemUptime
+                var heardPlayback = false
+                while !Task.isCancelled, self?.generation == token {
+                    let status = music.state.playbackStatus
+                    if status == .playing { heardPlayback = true }
+                    // play() can return before MusicKit publishes the new queue's playing state.
+                    if !heardPlayback && (status == .stopped || status == .paused) {
+                        if ProcessInfo.processInfo.systemUptime - started >= 15 {
+                            self?.failPlayback("Apple Music 未能开始播放。", generation: token)
+                            return
+                        }
+                    } else if self?.syncOfficialPlayback(music) != true { return }
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                }
+            } catch {
+                guard !Task.isCancelled, let self, self.generation == token else { return }
+                self.failPlayback(error.localizedDescription, generation: token)
+            }
+        }
+    }
+
+    private func syncOfficialPlayback(_ music: ApplicationMusicPlayer) -> Bool {
+        let time = music.playbackTime
+        switch music.state.playbackStatus {
+        case .playing, .seekingForward, .seekingBackward:
+            let started = state != .playing
+            state = .playing
+            if started { configureOutput(requestSampleRate: false) }
+            if #available(iOS 16, *) {
+                let quality = music.state.audioVariant?.playbackQualityName
+                if audioDiagnostics.officialQuality != quality { audioDiagnostics.officialQuality = quality }
+            }
+        case .interrupted:
+            state = .paused
+        case .paused where music.queue.currentEntry != nil && !(duration > 0 && position >= duration - 1 && time == 0):
+            state = .paused
+        case .paused, .stopped:
+            let ended = music.queue.currentEntry == nil || (duration > 0 && max(position, time) >= duration - 1)
+            if ended {
+                stop()
+                onFinish?()
+            } else {
+                failPlayback("Apple Music 播放已停止。", generation: generation)
+            }
+            return false
+        @unknown default: return true
+        }
+        if time.isFinite { position = max(0, time) }
+        emit()
+        return true
     }
 
     // MARK: 内部
@@ -829,9 +952,10 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
             note = "音频输出配置失败：\(error.localizedDescription)"
         }
         var info = audioDiagnostics
-        info.setOutput(sampleRate: hasActivatedSession ? session.sampleRate : 0,
-                       channels: hasActivatedSession ? session.outputNumberOfChannels : 0,
-                       name: hasActivatedSession ? session.currentRoute.outputs.map(\.portName).joined(separator: "、") : "",
+        let activeOutput = hasActivatedSession || (usesOfficialPlayer && state == .playing)
+        info.setOutput(sampleRate: activeOutput ? session.sampleRate : 0,
+                       channels: activeOutput ? session.outputNumberOfChannels : 0,
+                       name: activeOutput ? session.currentRoute.outputs.map(\.portName).joined(separator: "、") : "",
                        note: note)
         if info != audioDiagnostics { audioDiagnostics = info }
     }
@@ -845,6 +969,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         observations.metadataTask = nil
         observations.preparationTimeoutTask?.cancel()
         observations.preparationTimeoutTask = nil
+        if usesOfficialPlayer { ApplicationMusicPlayer.shared.pause() }
         player?.pause()
         state = .failed
         emit()

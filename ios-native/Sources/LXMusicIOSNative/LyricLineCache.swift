@@ -3,13 +3,22 @@ import Foundation
 /// Only cache usable lyrics so an explicit reopen can retry a failed request.
 struct LyricLineCache {
     static let capacity = 32
-    private var values: [String: [BuiltinLyrics.LyricLine]] = [:]
+    struct Entry: Equatable {
+        let raw: String
+        let lines: [BuiltinLyrics.LyricLine]
+
+        init(_ raw: String) {
+            self.raw = raw
+            lines = BuiltinLyrics.timedLines(from: raw)
+        }
+    }
+    private var values: [String: Entry] = [:]
     private var order: [String] = []
 
-    subscript(id: String) -> [BuiltinLyrics.LyricLine]? {
+    subscript(id: String) -> Entry? {
         get { values[id] }
         set {
-            guard let newValue, !newValue.isEmpty else {
+            guard let newValue, !newValue.lines.isEmpty else {
                 values.removeValue(forKey: id)
                 order.removeAll { $0 == id }
                 return
