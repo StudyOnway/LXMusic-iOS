@@ -5,6 +5,7 @@ import FoundationNetworking
 
 enum MusicScriptHTTP {
     typealias Object = MusicScriptWire.Object
+    @TaskLocal static var receivedBytes: (@Sendable (Int) -> Void)?
 
     // 默认 UA 与上游 RN 同款桌面 Chrome 69（src/core/init/userApi/request.js:6-8，桌面版事实标准）；
     // 部分音源接口会拒绝无 UA 的请求，仅当脚本未自带 UA 头时兜底。
@@ -43,7 +44,8 @@ enum MusicScriptHTTP {
 
     static func fetch(_ request: URLRequest, session: URLSession, limit: Int, followMax: Int? = nil, prefixOnly: Bool = false) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
-        let receiver = BoundedHTTPReceiver(limit: max(0, limit), followMax: followMax, prefixOnly: prefixOnly)
+        let receiver = BoundedHTTPReceiver(limit: max(0, limit), followMax: followMax, prefixOnly: prefixOnly,
+                                           receivedBytes: receivedBytes)
         #if canImport(FoundationNetworking)
         // swift-corelibs 的 dataTask 不分发 task.delegate 回调，主机测试使用会话级代理。
         let transport = URLSession(configuration: session.configuration, delegate: receiver, delegateQueue: nil)
@@ -125,15 +127,17 @@ private final class BoundedHTTPReceiver: NSObject, URLSessionDataDelegate, @unch
     private let limit: Int
     private let followMax: Int?
     private let prefixOnly: Bool
+    private let receivedBytes: (@Sendable (Int) -> Void)?
     private var followed = 0
     private var data = Data()
     private var response: HTTPURLResponse?
     private var failure: Error?
 
-    init(limit: Int, followMax: Int?, prefixOnly: Bool) {
+    init(limit: Int, followMax: Int?, prefixOnly: Bool, receivedBytes: (@Sendable (Int) -> Void)?) {
         self.limit = limit
         self.followMax = followMax
         self.prefixOnly = prefixOnly
+        self.receivedBytes = receivedBytes
         super.init()
     }
 
@@ -157,6 +161,7 @@ private final class BoundedHTTPReceiver: NSObject, URLSessionDataDelegate, @unch
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
         guard failure == nil else { return }
+        receivedBytes?(chunk.count)
         if prefixOnly {
             data.append(chunk.prefix(max(0, limit - data.count)))
             if data.count >= limit, let response {

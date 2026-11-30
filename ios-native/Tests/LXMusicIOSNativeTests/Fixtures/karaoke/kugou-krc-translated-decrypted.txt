@@ -1,0 +1,5 @@
+[ti:合成测试]
+[ar:LX Music iOS tests]
+[language:eyJjb250ZW50IjpbeyJ0eXBlIjoxLCJseXJpY0NvbnRlbnQiOltbIuWQiOaIkOatjOivjeeahOivkeaWhyJdLFsi5rWL6K+V5a6M5oiQ55qE6K+R5paHIl1dfV19]
+[0,1000]<0,500,0>合成<500,500,0>歌词
+[1000,1000]<0,500,0>测试<500,500,0>完成

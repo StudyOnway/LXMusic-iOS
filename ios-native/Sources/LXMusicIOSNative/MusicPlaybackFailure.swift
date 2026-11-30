@@ -10,6 +10,10 @@ struct MusicPlaybackFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 
+    static func atSite(_ message: String, site: MusicSite) -> String {
+        "\(site.title)：\(message)"
+    }
+
     /// 把 error 包成「阶段：原因」；取消类错误原样透传，不改变调用方的取消语义。
     static func stage(_ stage: String, _ error: Error, placeholder: String = "连接中断或服务器响应异常") -> Error {
         if error is CancellationError { return error }

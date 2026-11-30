@@ -171,7 +171,7 @@ final class MusicCrossSiteSwitcherTests: XCTestCase {
             autoSwitchSource: { true }, playbackRequested: { true }, pendingQueue: { [] })
         guard case .exhausted(let message) = outcome else { return XCTFail("应穷尽: \(outcome)") }
         report(message)   // 接线镜像：exhausted → 恰一次 reportPlaybackError（landed/aborted 不播报）
-        XCTAssertEqual(message, "无法播放「晴天 (Deluxe)」：星轨音源：HTTP 500（已尝试自动换源）")
+        XCTAssertEqual(message, "无法播放「晴天 (Deluxe)」：Apple Music：星轨音源：HTTP 500（已尝试自动换源）")
         XCTAssertEqual(announcements, [message])                          // 恰一次终态播报载荷
         XCTAssertEqual(searches.map(\.site), [.kw, .kg, .tx, .wy, .mg])   // 按站序、跳过自身站（am）
         // kw 候选无声明 kw 的源（零请求）；kg 候选由 S2 降档链试败；tx 搜索失败零解析请求

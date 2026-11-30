@@ -1,15 +1,15 @@
 import Foundation
 
-/// Keep recent parsed lyrics, including failures, without retaining a whole listening history.
+/// Only cache usable lyrics so an explicit reopen can retry a failed request.
 struct LyricLineCache {
     static let capacity = 32
-    private var values: [String: Result<[BuiltinLyrics.LyricLine], Error>] = [:]
+    private var values: [String: [BuiltinLyrics.LyricLine]] = [:]
     private var order: [String] = []
 
-    subscript(id: String) -> Result<[BuiltinLyrics.LyricLine], Error>? {
+    subscript(id: String) -> [BuiltinLyrics.LyricLine]? {
         get { values[id] }
         set {
-            guard let newValue else {
+            guard let newValue, !newValue.isEmpty else {
                 values.removeValue(forKey: id)
                 order.removeAll { $0 == id }
                 return

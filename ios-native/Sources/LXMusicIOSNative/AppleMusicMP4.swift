@@ -201,6 +201,64 @@ enum AppleMusicMP4 {
         var mdat = try box(data, moof.end)
         while ["emsg", "prft"].contains(mdat.type) { mdat = try box(data, mdat.end) }
         try require(mdat.type == "mdat")
+        return try sampleTable(data, moof: moof, base: base, mdat: mdat, initialization: initialization)
+    }
+
+    // 渐进头部计划（FR-001）：从可能截断的分片头部解析 moof 样本表；mdat 只要求
+    // 头部在场，载荷区间由声明尺寸给出（data 本地坐标）。头部不完整或样本表无效
+    // 时抛错，由调用方回退整片路径。
+    static func fragmentPlan(_ head: Data, base: Int,
+                             initialization: Initialization) throws -> (fragment: [Sample], mdatBody: Int, mdatEnd: Int) {
+        var offset = 0
+        repeat {
+            try bytes(head, offset, 0)
+            let item = try box(head, offset)
+            guard item.type == "moof" else { offset = item.end; continue }
+            var at = item.end
+            var mdat = try declaredBox(head, at)
+            while mdat.type != "mdat" {
+                // 与 fragment() 的全量解析一致：mdat 之前的 emsg/prft 须完整在场。
+                try require(["emsg", "prft"].contains(mdat.type))
+                at = (try box(head, at)).end
+                mdat = try declaredBox(head, at)
+            }
+            let fragment = try sampleTable(head, moof: item, base: base, mdat: mdat, initialization: initialization)
+            return (fragment, mdat.body, mdat.end)
+        } while true
+    }
+
+    // 读取 box 声明头：头 8/16 字节须完整在场，声明尺寸允许超出数据长度
+    // （mdat 载荷将由渐进管线流式补齐）。
+    private static func declaredBox(_ data: Data, _ start: Int) throws -> Box {
+        try bytes(data, start, 8)
+        let size32 = try integer(data, start)
+        let kind = try type(data, start + 4)
+        let header = size32 == 1 ? 16 : 8
+        let size = try size32 == 1 ? integer(data, start + 8, 8) : size32
+        try require(size32 > 0 && size >= header && size <= Int.max - start)
+        return Box(type: kind, start: start, body: start + header, end: start + size)
+    }
+
+    /// Bytes needed through the mdat header, without requesting its payload.
+    static func fragmentHeadLength(_ head: Data, segmentLength: Int) throws -> Int {
+        var offset = 0
+        while true {
+            try require(offset <= segmentLength - 8)
+            if head.count < offset + 8 { return offset + 8 }
+            if try integer(head, offset) == 1, head.count < offset + 16 {
+                try require(offset <= segmentLength - 16)
+                return offset + 16
+            }
+            let item = try declaredBox(head, offset)
+            try require(item.end <= segmentLength)
+            if item.type == "mdat" { return item.body }
+            offset = item.end
+        }
+    }
+
+    // moof 内样本表（tfhd/trun/senc）；mdat 只提供载荷边界校验。
+    private static func sampleTable(_ data: Data, moof: Box, base: Int, mdat: Box,
+                                    initialization: Initialization) throws -> [Sample] {
         let trafs = try children(data, moof).filter { $0.type == "traf" }
         try require(trafs.count == 1)
         let traf = trafs[0], tfhd = try child(data, traf, "tfhd")

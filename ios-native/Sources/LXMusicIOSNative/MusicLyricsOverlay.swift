@@ -99,7 +99,7 @@ struct LyricsArea: View {
         .accessibilityLabel("歌词")
         .onReceive(player.$position) { position in
             playbackPosition = position
-            let next = timeline.index(at: position)
+            let next = session.playing?.id == item.id ? timeline.index(at: position) : nil
             if currentLyricIndex != next { currentLyricIndex = next }
         }
         // task id 含偏移（T22）：校准变化即重装配——session.lyricLines 返回时应用最新
@@ -117,13 +117,14 @@ struct LyricsArea: View {
             loadedItemID = item.id
             if let lines, !lines.isEmpty {
                 lyricLines = lines; timeline = LyricPlaybackTimeline(lines)
-                currentLyricIndex = timeline.index(at: player.position)
+                currentLyricIndex = session.playing?.id == item.id ? timeline.index(at: player.position) : nil
                 lyricsUnavailable = false
                 // 字级探测独立于逐行链结果（命中失败自动回退逐行，FR-033）；
                 // VoiceOver 下数据照常缓存，仅渲染决策降级（FR-035，运行时切换即生效）。
                 // 与逐行链同向校准（T22，正 = 提前）：字级时刻在 session 侧原样缓存，这里
                 // 按「有效时刻 = 原时刻 − 偏移」对齐行高亮与逐字点亮，改校准经 task(id:) 重装配。
                 if let karaoke = await session.karaokeLyrics(for: item) {
+                    guard !Task.isCancelled else { return }
                     let offset = session.lyricOffsetSeconds
                     karaokeTimeline = KaraokeTimeline(offset == 0 ? karaoke.lines : karaoke.lines.map { line in
                         KaraokeLine(start: line.start - offset, end: line.end - offset, text: line.text,

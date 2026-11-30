@@ -116,4 +116,62 @@ private actor ApplePreparationCounter {
         try store.disable(script.id)
         do { _ = try await task.value; XCTFail() } catch { XCTAssertTrue(error is CancellationError) }
     }
+
+    /// 源解析截止（FR-201/AC-201）：am 原生解析悬挂（首分片永不交付）须在截止内按源解析失败
+    /// 退还——截止错误非取消，池轮换推进到下一启用源并按既有语义记录负缓存；截止同时释放
+    /// pending 与在途流，不留下永久挂起。生产截止为 15s 常量，测试注入短截止验证路径。
+    func testNativeResolveDeadlineExpiresFailsSourceAndAdvancesRotation() async throws {
+        let root = try directory(), counter = ResolveCounter()
+        let hanging = try AppleMusicBackendTests.script(name: "ikun test")
+        let healthy = try AppleMusicBackendTests.script(name: "ikun test failover", address: "https://backend.example/alt")
+        let fixture = AppleMusicPreparationTests.fixture()
+        let playback = AppleMusicPlayback(directory: root, resolveDeadline: 200_000_000, prepare: { _, _, quality, destination, _ in
+            guard await counter.next() > 1 else {
+                try await Task.sleep(nanoseconds: 3_600_000_000_000) // 悬挂：仅截止/取消可退出（取消时抛错）
+                return .init(url: destination, quality: quality) // 不可达：悬挂休眠不正常返回
+            }
+            try fixture.media.write(to: destination)
+            return .init(url: destination, quality: quality)
+        })
+        let host = ScriptTestHost()
+        host.site = "am"; host.actions = ["musicUrl"]; host.qualities = ["flac", "320k"]
+        let store = MusicScriptStore(file: root.appendingPathComponent("scripts.json"), applePlayback: playback) { host }
+        try await store.enable(hanging)
+        try await store.enable(healthy)
+        let cache = MusicSourceNegativeCache()
+        let item = CatalogItem(site: .am, kind: .song, key: "123", title: "Synthetic")
+        let probe = SettleProbe()
+        let resolution = Task { [probe] in
+            defer { probe.settled = true }
+            return try await store.musicURLInfo(for: item, quality: "flac", negativeCache: cache)
+        }
+        for _ in 0..<300 where !probe.settled { try await Task.sleep(nanoseconds: 10_000_000) } // ≤3s 观测窗（截止 0.2s）
+        guard probe.settled else { XCTFail("悬挂源未在截止内判失败并推进轮换"); return }
+        let resolved = try await resolution.value
+        XCTAssertEqual(resolved.source.id, healthy.id) // 截止推进池轮换
+        XCTAssertTrue(cache.hasFailed(itemID: item.id, sourceID: hanging.id)) // 负缓存按既有语义记录
+        let again = try await store.musicURLInfo(for: item, quality: "flac", negativeCache: cache)
+        XCTAssertEqual(again.source.id, healthy.id) // 已失败组合跳过，不再悬挂
+        let prepared = await counter.count()
+        XCTAssertEqual(prepared, 2) // 1 悬挂 + 1 成功；再次解析零新增准备
+        // 截止已释放 pending 与在途流：同条目无负缓存再解析从池首重试——S1 进入全新解析并成功
+        // 交付（悬挂注入仅首调用）；若截止未释放 pending，此处将挂死在已取消的僵尸工作上。
+        let third = try await store.musicURLInfo(for: item, quality: "flac")
+        XCTAssertEqual(third.source.id, hanging.id) // S1 新工作全新解析并成功交付
+        let retried = await counter.count()
+        XCTAssertEqual(retried, 3) // 1 悬挂（S1）+ 2 成功（S2 交付、S1 重试交付）
+        playback.invalidate()
+    }
+}
+
+/// 悬挂注入计数器：首调用悬挂（等截止），其余交付合成媒体。
+private actor ResolveCounter {
+    var calls = 0
+    func next() -> Int { calls += 1; return calls }
+    func count() -> Int { calls }
+}
+
+/// 解析完成探针（MainActor 域内读写）：观测解析是否在截止观测窗内落定。
+private final class SettleProbe {
+    var settled = false
 }

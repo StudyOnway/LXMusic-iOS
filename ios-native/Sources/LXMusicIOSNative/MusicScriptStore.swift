@@ -6,6 +6,12 @@ import FoundationNetworking
 import Combine
 #endif
 
+/// JS 会话交换与 am 原生解析共用的截止预算。
+enum MusicSourceResolveDeadline {
+    static let nanoseconds: UInt64 = 15_000_000_000
+    static let timeoutMessage = "音源响应超时。"
+}
+
 @MainActor final class MusicScriptStore {
     private struct Archive: Codable {
         var scripts = [MusicScript]()
@@ -75,7 +81,7 @@ import Combine
     }
 
     // updateAlertEnabled 置于 makeHost 之后（尾闭包前向扫描先命中 makeHost，既有调用点不受影响）。
-    init(file: URL, http: URLSession = MusicScriptHTTP.makeSession(), timeout: UInt64 = 20_000_000_000,
+    init(file: URL, http: URLSession = MusicScriptHTTP.makeSession(), timeout: UInt64 = MusicSourceResolveDeadline.nanoseconds,
          applePlayback: AppleMusicPlayback = .shared,
          makeHost: @escaping @MainActor () throws -> MusicScriptHosting = {
              #if canImport(CommonCrypto) && canImport(JavaScriptCore)
@@ -240,6 +246,35 @@ import Combine
         pendingUpdateAlerts.removeFirst()
     }
 
+    /// 仅重建超时会话，业务失败与用户取消继续沿用原引擎。
+    nonisolated static func triggersEngineRebuild(_ error: Error) -> Bool {
+        (error as? MusicScriptError)?.message == MusicSourceResolveDeadline.timeoutMessage
+    }
+
+    /// 身份守卫避免并发超时误注销已替换的会话；后台握手不阻塞当前换源。
+    private func retireHungEngine(for script: MusicScript, engine failed: MusicScriptSession) {
+        guard engines[script.id] === failed else { return }
+        engines.removeValue(forKey: script.id)
+        failed.destroyForRebuild()
+        Task { await rebuildEngine(for: script) }
+    }
+
+    /// 先登记再等待握手，使并发请求共享新会话；启动失败后留给下一请求重试。
+    private func rebuildEngine(for script: MusicScript) async {
+        guard enabledIDs.contains(script.id), engines[script.id] == nil else { return }
+        guard let fresh = try? session(script.id) else { return }
+        engines[script.id] = fresh
+        do {
+            try await fresh.start(script)
+            guard engines[script.id] === fresh else { fresh.stop(); return }
+        } catch {
+            if engines[script.id] === fresh {
+                engines.removeValue(forKey: script.id)
+                fresh.stop()
+            }
+        }
+    }
+
     // Called only after consent. A failed handshake never enters the pool; other sources' running engines stay untouched.
     func enable(_ script: MusicScript, makeDefault: Bool = false) async throws {
         if let loadError { throw MusicScriptError(loadError) }
@@ -365,7 +400,7 @@ import Combine
     /// 成功携带（用户请求档→回包协商档）降档信息。取消（停用/删除/用户停止）立即中断不降档不轮换。
     /// `startingFrom` 指定起试源（停用/删除最近播放源后的接续切换，AC-007）：按池序回绕轮换；
     /// 指定源不在池中则维持池序。
-    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false, completeFile: Bool = false) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
+    private func resolve(_ action: String, item: CatalogItem, quality: String = "128k", allowRotation: Bool, startingFrom preferred: MusicScript? = nil, markAsUsed: Bool = true, negativeCache: MusicSourceNegativeCache? = nil, shareableOnly: Bool = false, completeFile: Bool = false, textLyrics: Bool = false) async throws -> (value: String, type: String?, lxlyric: String?, source: MusicScript, downgrade: (from: String, to: String)?) {
         if let loadError { throw MusicScriptError(loadError) }
         var pool = enabledScripts
         if let preferred, let index = pool.firstIndex(where: { $0.id == preferred.id }) {
@@ -380,15 +415,25 @@ import Combine
         guard let first = pool.first else { throw MusicScriptError("尚未启用音源。") }
         var lastError: Error?
         for script in allowRotation ? pool : [first] {
+            let started = DispatchTime.now().uptimeNanoseconds
             do {
                 let engine = try await runningEngine(for: script)
                 var tierError: Error?
                 for tier in attemptTiers(action: action, requested: quality, site: item.site, engine: engine) {
                     do {
+                        try Task.checkCancellation()
+                        // 握手与降档共享源预算，避免每一档重新获得完整等待时间。
+                        let elapsed = DispatchTime.now().uptimeNanoseconds - started
+                        let remaining = !completeFile && !shareableOnly ? timeout - min(timeout, elapsed) : nil
+                        if remaining == 0 { throw MusicScriptError(MusicSourceResolveDeadline.timeoutMessage) }
                         let reply: (value: String, type: String?, lxlyric: String?)
-                        let native = action == "musicUrl" && item.site == .am
+                        let nativeLyrics = textLyrics && !engine.declaresLyrics(for: .am)
+                        let native = item.site == .am && (action == "musicUrl" || nativeLyrics)
                             ? AppleMusicBackend(script: script, session: http) : nil
-                        if let native {
+                        if let native, nativeLyrics {
+                            let seconds = Double(remaining ?? timeout) / 1_000_000_000
+                            reply = (try await native.lyric(songID: item.key, timeout: seconds), nil, nil)
+                        } else if let native {
                             let resource: AppleMusicPlayback.Resource
                             if shareableOnly {
                                 let media = try await native.media(songID: item.key, quality: tier)
@@ -403,11 +448,15 @@ import Combine
                             } else {
                                 // 播放路径在首分片就绪时返回通道代理 URL，整曲后台续流。
                                 resource = try await applePlayback.resolve(script: script, songID: item.key,
-                                    quality: tier, backend: native)
+                                    quality: tier, backend: native, timeout: remaining)
                             }
                             reply = (resource.url.absoluteString, resource.quality, nil)
                         } else {
-                            reply = try await engine.resolve(action, item: item, quality: tier)
+                            do { reply = try await engine.resolve(action, item: item, quality: tier, timeout: remaining) }
+                            catch {
+                                if Self.triggersEngineRebuild(error) { retireHungEngine(for: script, engine: engine) }
+                                throw error
+                            }
                         }
                         try Task.checkCancellation()
                         // 回包抵达前源被停用/删除则作废（与既有 disable 语义一致）。
@@ -430,6 +479,9 @@ import Combine
                         return (reply.value, reply.type, reply.lxlyric, script, downgrade)
                     } catch {
                         if error is CancellationError { throw error }
+                        if Self.triggersEngineRebuild(error) { throw error }
+                        // 已注销的会话不能继续降档；当前截止不能被上一档业务错误覆盖。
+                        guard engines[script.id] === engine else { throw error }
                         tierError = error
                     }
                 }
@@ -492,7 +544,9 @@ import Combine
     /// 歌词路径：默认只试池首源不轮换（下载持久化与逐字歌词脚本通道的既有口径）；`allowRotation`
     /// （播放页按「自动换源」传入，FR-017/BR-005）为真时按换源优先级逐个尝试声明了该站歌词的
     /// 已启用音源，全部未命中抛最后一个错误（由 LyricSource 回退内置站点）。
-    func lyric(for item: CatalogItem, allowRotation: Bool = false) async throws -> String { try await lyricPayload(for: item, allowRotation: allowRotation).lyric }
+    func lyric(for item: CatalogItem, allowRotation: Bool = false) async throws -> String {
+        try await resolve("lyric", item: item, allowRotation: allowRotation, markAsUsed: false, textLyrics: true).value
+    }
 
     /// 歌词回包容器（FR-033 脚本通道）：`lyric` 逐行文本 + `lxlyric` 官方预留字级 JSON
     /// （老音源不回传该字段时为 nil）。

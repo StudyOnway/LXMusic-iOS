@@ -57,6 +57,6 @@ struct MusicCrossSiteSwitcher {
             }
         }
         guard !Task.isCancelled, playbackRequested() else { return .aborted }
-        return .exhausted(message: "无法播放「\(item.title)」：\(MusicFallbackNotice.attributed(originalError))（已尝试自动换源）")
+        return .exhausted(message: "无法播放「\(item.title)」：\(MusicPlaybackFailure.atSite(MusicFallbackNotice.attributed(originalError), site: item.site))（已尝试自动换源）")
     }
 }

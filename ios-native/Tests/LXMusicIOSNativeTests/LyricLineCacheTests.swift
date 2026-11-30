@@ -2,32 +2,27 @@ import XCTest
 @testable import LXMusicIOSNative
 
 final class LyricLineCacheTests: XCTestCase {
-    func testOldestLyricsAndFailuresAreEvictedAfterCapacityIsReached() throws {
+    func testOldestLyricsAreEvictedOnlyByUsableLyrics() {
         var cache = LyricLineCache()
-        for index in 0..<LyricLineCache.capacity {
-            cache["\(index)"] = .success(BuiltinLyrics.timedLines(from: "[00:01.00]Song \(index)"))
-        }
-        XCTAssertNotNil(cache["0"])
-        cache["next"] = .failure(NativeCatalogError.offline)
+        let lines = BuiltinLyrics.timedLines(from: "[00:01.00]Song")
+        for index in 0..<LyricLineCache.capacity { cache["\(index)"] = lines }
+        cache["missing"] = []
+        XCTAssertNil(cache["missing"])
+        XCTAssertEqual(cache["0"], lines)
+        cache["0"] = lines
+        cache["new"] = lines
         XCTAssertNil(cache["0"])
-        XCTAssertNotNil(cache["1"])
-        XCTAssertThrowsError(try cache["next"]?.get())
-        for index in 0..<LyricLineCache.capacity {
-            cache["more-\(index)"] = .success([])
-        }
-        XCTAssertNil(cache["next"])
+        XCTAssertEqual(cache["1"], lines)
     }
 
-    func testReplacingAndRemovingAnEntryDoesNotConsumeExtraCapacity() throws {
+    func testEmptyResultCanBeRetriedAndSuccessfulEntryRemoved() {
         var cache = LyricLineCache()
-        cache["same"] = .failure(NativeCatalogError.offline)
-        cache["same"] = .success([])
-        XCTAssertEqual(try cache["same"]?.get().count, 0)
-        cache["same"] = nil
-        for index in 0..<LyricLineCache.capacity {
-            cache["\(index)"] = .success([])
-        }
-        XCTAssertNil(cache["same"])
-        XCTAssertNotNil(cache["0"])
+        cache["song"] = []
+        XCTAssertNil(cache["song"])
+        let lines = BuiltinLyrics.timedLines(from: "[00:01.00]Song")
+        cache["song"] = lines
+        XCTAssertEqual(cache["song"], lines)
+        cache["song"] = nil
+        XCTAssertNil(cache["song"])
     }
 }

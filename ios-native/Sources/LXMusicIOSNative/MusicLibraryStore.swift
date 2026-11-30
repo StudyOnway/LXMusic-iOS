@@ -474,18 +474,37 @@ final class MusicLibraryStore {
         }
     }
 
-    /// 歌词文本落盘（Lyrics/，UTF-8 的 .lrc）并记入条目 lyricFile；空文本或写盘失败静默返回。
+    /// 自动下载附属歌词仍采用尽力保存；用户主动下载走抛错版本。
     func persistLyrics(for item: CatalogItem, text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !item.key.hasPrefix("local:"), !trimmed.isEmpty else { return }
-        let name = MusicLibraryMedia.lyricName(for: item)
-        do {
-            try FileManager.default.createDirectory(at: lyrics, withIntermediateDirectories: true)
-            try Data(trimmed.utf8).write(to: lyrics.appendingPathComponent(name), options: .atomic)
-        } catch { return }
-        try? commit { next in
-            if let i = next.entries.firstIndex(where: { $0.item.id == item.id }) { next.entries[i].lyricFile = name }
+        guard !item.key.hasPrefix("local:") else { return }
+        _ = try? saveLyrics(for: item, text: text)
+    }
+
+    /// 原始 LRC 原样落盘；仅关联已有条目，失败恢复此前文件。
+    @discardableResult
+    func saveLyrics(for item: CatalogItem, text: String) throws -> URL {
+        guard item.kind == .song else { throw MusicLibraryError.notSong }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw BuiltinLyricsError.noLyrics
         }
+        try requireWritable()
+        let name = MusicLibraryMedia.lyricName(for: item)
+        let url = lyrics.appendingPathComponent(name)
+        let previous = FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+        try FileManager.default.createDirectory(at: lyrics, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url, options: .atomic)
+        do {
+            if contains(item) {
+                try commit { next in
+                    if let i = next.entries.firstIndex(where: { $0.item.id == item.id }) { next.entries[i].lyricFile = name }
+                }
+            }
+        } catch {
+            if let previous { try previous.write(to: url, options: .atomic) }
+            else { try FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        return url
     }
 
     /// 条目记录的本地封面位置；条目无记录或文件已丢失（被手动删除等）返回 nil，显示端

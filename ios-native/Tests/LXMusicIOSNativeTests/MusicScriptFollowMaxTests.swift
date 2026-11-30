@@ -108,6 +108,21 @@ server.serve_forever()
         try await MusicScriptHTTP.fetch(URLRequest(url: url), session: MusicScriptHTTP.makeSession(), limit: 4096, followMax: followMax)
     }
 
+    func testReceivedByteProgressFlowsFromHTTPIntoStreamChannel() async throws {
+        let server = try server()
+        defer { server.stop() }
+        let file = StreamingMediaChannel.controlledCacheRoot().appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("progress.m4a")
+        let (data, _) = try await MusicScriptHTTP.$receivedBytes.withValue({ count in
+            StreamingMediaChannel.recordReceivedBytes(count, file: file)
+        }) {
+            try await fetch(server.url("/progress"), followMax: nil)
+        }
+        XCTAssertGreaterThan(data.count, 0)
+        XCTAssertEqual(StreamingMediaChannel.receivedByteCount(for: file), Int64(data.count))
+        XCTAssertEqual(StreamingMediaChannel.receivedByteCount(for: file.appendingPathExtension("other")), 0)
+    }
+
     // follow_max=0：30x 响应原样返回给脚本（statusCode/Location 头保留），不发起跟随。
     func testFollowMaxZeroReturnsRedirectAsIs() async throws {
         let server = try server()

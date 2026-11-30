@@ -6,7 +6,7 @@
 
 `MusicScriptStore` 对 `am/musicUrl` 检查音源名称/作者及脚本中的字面量 `API_URL`、`API_KEY`。匹配后由 `AppleMusicBackend` 保留完整媒体对象，没有配置的源继续调用脚本。
 
-HLS 分支读取完整清单、初始化段及字节范围分片。`AppleMusicMP4` 验证音轨、样本与子样本边界，`TemariTemplate` 使用宿主取得的模板处理样本。整文件准备器先写样本临时文件，再建立带 `mdat` 头和正确偏移的普通 M4A，成功后才交付；该路径现用于下载入库。播放走流式准备，首个分片落盘即可起播，见下节。
+HLS 分支读取完整清单、初始化段及字节范围分片。`AppleMusicMP4` 验证音轨、样本与子样本边界，`TemariTemplate` 使用宿主取得的模板处理样本。整文件准备器先写样本临时文件，再建立带 `mdat` 头和正确偏移的普通 M4A，成功后才交付；该路径现用于下载入库。播放走分片内渐进准备，首个完整样本落盘即可交付播放器，见下节。交付时间与实际出声时间分别观测。
 
 `320k` 对应 AAC，`flac`/`hires` 对应 ALAC；档位名称沿用音源协议。实际编码、采样率与位深从初始化段读取；档位或编码不符即失败，由既有降档和换源逻辑处理。`hires` 要求 ALAC 且采样率超过 48 kHz 或位深超过 16 bit。
 
@@ -19,15 +19,23 @@ HLS 分支读取完整清单、初始化段及字节范围分片。`AppleMusicMP
 
 ## 流式播放架构
 
-播放不等待整曲下载。`AppleMusicStreamingPreparation.prepare` 以分片滑动窗口并发下载（默认 3 路，参数 `concurrency`），`TemariTemplate.makeStream` 将分片按播放顺序送入 Temari 0.3.1 流式解密器（C 桥 `lx_temari_stream_*`），解密输出以 fMP4 增量落盘：`ftyp` 与保留 `mvex/trex` 的干净 `moov` 在前，随后逐分片追加 `moof+mdat`。输出路径自始即最终文件名，无 `.partial` 改名；取消或失败删除残留文件。解密算法与密钥获取方式和整文件路径一致，Temari 固定 0.3.1 不变。
+播放不等待整曲或整个首分片下载。`AppleMusicStreamingPreparation.prepare` 先用三路窗口预取分片计划：首探64KiB，遇较大样本表时按box声明仅补缺失字节，最多2MiB。头部与样本范围校验失败时回退整片；取消和模板错误直接返回，已写载荷发生错误不再重写整片。
 
-解密产物经 `StreamingMediaChannel`/`StreamingMediaResourceLoader`（AVAssetResourceLoaderDelegate，自定义协议 `lx-stream://<不透明标识>/media`）供给 AVPlayer。进程内注册表白名单仅限当次会话缓存目录，代理 URL 不含真实路径。选 ResourceLoader 而非本地 HTTP 服务：HTTP 206 需要确定的总长，流式文件完成前总长未知；按块应答无此限制，也免去 ATS 与端口管理。`contentLength` 上报标称 4 GiB（`nominalContentLength`），真实时长由 `moov`/`moof` 链给出。播放器对通道条目设 45 秒前向缓冲水位（该属性仅对流式/渐进类条目生效）；直连本地文件与远程条目维持 0 秒/10 秒不变。
+取得清单后，初始化段、首分片头部和首个模板同时请求。每个分片按播放顺序经过Temari流式解密，输出 `ftyp+moov+(moof+mdat)×N`。首探未包含完整样本时仅续取首样本所需字节，首个完整明文样本写入即发就绪信号；其余载荷按256KiB顺序子范围续取。对取消的响应覆盖模板、分片计划及逐样本循环，失败删除未完成产物。
 
-播放语义：解析在首个分片完整落盘时即返回代理 URL 起播，整曲由流式引擎后台续流；整曲流完后以真实文件 URL 登记会话缓存，2 GiB 会话上限、单曲 512 MiB 预留与重启清理不变，缓存命中重播秒开且仍经通道播放。跳歌经 `cancelStreaming(except:)` 取消在途流、删除文件、不登记缓存；并发解析沿用等待者去重。代理 URL 不进入分享与下载登记，`contains(file://)` 判定仍以真实文件 URL 为准。
+输出经 `StreamingMediaChannel` 与 `StreamingMediaResourceLoader` 供给AVPlayer。代理URL使用不透明token，注册表限定受控缓存目录。文件增长时缺失区间等待，整曲完成后登记真实长度并在EOF完成加载；读取从 `currentOffset` 续接，避免重复交付。完成前内容长度仍使用名义值，实际seek及曲尾行为需设备验证。
+
+代理流从已校验的初始化段取得编码、位深和采样率，播放器可以据此配置输出并起播。系统音轨诊断随后补充。代理流的前向缓冲偏好在启动时为 1 秒，进入播放后恢复为 45 秒。Apple Music 直连先读取 64 KiB 验证音轨，头部不完整时再续读，累计上限为 2 MiB。
+
+整曲流完后登记会话成品缓存，2GiB会话上限、单曲512MiB上限与重启清理保持。跳歌取消在途流并清理，不登记完成缓存；缓存清查不删除正在供播放器使用的完成文件。下载独立准备传统M4A，分享不暴露代理URL。
+
+起播计时日志含 `url/manifest/init/key/moof/sample/fragment/fallback`；key在模板请求结束时计时。新增 `item_ready/first_playback_progress` 自播放器引擎接管资源开始计时，只记录阶段和毫秒。并行阶段不可相加，播放器时钟推进也不能代替真实出声测量。
 
 中途失败恢复沿用既有恢复预算机：在播条目失败先 reload 一次，再跨站换源一次，穷尽后明确报错。恢复落点从头播放并清空断点；穷尽时保留断点，手动重试可续播。解析阶段失败的换源语义与既有跨站换源一致。重试不设人工定时器，重解析的网络往返即天然时延。
 
-边界：非 am 音源与脚本取链路径零行为改动；后端 `/music/url`、`/music/key` 契约与 `X-Api-Key` 用法不变。`StreamingAudioMetadata.headerInspectionApplies(to:)` 仅对 `lx-stream` 代理 URL 跳过文件头启发式，其余 URL 的元数据诊断行为不变。同一首歌边播边下载时，流式播放缓存与下载成品并存至会话末，双倍占用会话预算属有意取舍。上述播放行为的设备实测（起播、seek、到末尾、弱网、缓存秒开、失败换源实感、预取衔接、离线播放）待真机验收，记录归口 [VALIDATION.md](VALIDATION.md)。
+边界：解析截止与缓冲看门狗同时用于普通脚本源和 am；后端 `/music/url`、`/music/key` 契约与 `X-Api-Key` 用法不变。`StreamingAudioMetadata.headerInspectionApplies(to:)` 仅对 `lx-stream` 代理 URL 跳过文件头启发式，其余 URL 的元数据诊断行为不变。同一首歌边播边下载时，流式播放缓存与下载成品并存至会话末，双倍占用会话预算属有意取舍。上述播放行为的设备实测（起播、seek、到末尾、弱网、缓存秒开、失败换源实感、预取衔接、离线播放）待真机验收，记录归口 [VALIDATION.md](VALIDATION.md)。
+
+源解析现有 15 秒总截止，握手与音质降档共享预算，包含 am 等待首个可播输出。播放缓冲期间另有 10 秒无进展看门狗，同时采样网络接收、落盘长度及缓冲区间；持续下载大分片不会仅因尚未出声而失败。看门狗进入既有失败恢复路径，作废 URL 及原生准备缓存后重取，最终错误包含站点名。
 
 ## 网络与资源边界
 

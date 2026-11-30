@@ -7,6 +7,13 @@ import FoundationNetworking
 // ObjC 桥接占位错误（Foundation._GenericObjCError）与各阶段失败必须映射为可读中文，
 // UA 常量必须存在且可被脚本自定义头覆盖。均为纯 Foundation 逻辑，Linux 可跑。
 final class MusicPlaybackFailureTests: XCTestCase, @unchecked Sendable {
+    func testPlaybackFailureNamesEverySiteAndPreservesReason() {
+        for site in MusicSite.allCases {
+            for reason in ["音源响应超时。", "网络长时间无数据进展", "已尝试自动换源"] {
+                XCTAssertEqual(MusicPlaybackFailure.atSite(reason, site: site), "\(site.title)：\(reason)")
+            }
+        }
+    }
     func testPlaceholderObjCBridgeErrorIsDetected() {
         XCTAssertTrue(MusicPlaybackFailure.isPlaceholder(NSError(domain: "Foundation._GenericObjCError", code: 0)))
         XCTAssertTrue(MusicPlaybackFailure.isPlaceholder(NSError(domain: "", code: 0)))

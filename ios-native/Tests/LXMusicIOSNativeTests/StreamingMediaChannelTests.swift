@@ -93,16 +93,20 @@ final class StreamingMediaChannelTests: XCTestCase, @unchecked Sendable {
         try Data([0]).write(to: file)
         XCTAssertEqual(PlaybackStreamRoute.resolve(file), .direct(file))
         XCTAssertEqual(PlaybackStreamRoute.resolve(file).forwardBufferDuration, 0)
-        let proxy = try XCTUnwrap(StreamingMediaChannel.register(file: file))
+        let format = PlaybackAudioDiagnostics(codec: "ALAC", sampleRate: 96000, bitDepth: 24)
+        let proxy = try XCTUnwrap(StreamingMediaChannel.register(file: file, format: format))
+        XCTAssertEqual(StreamingMediaChannel.startupFormat(for: proxy), format)
         XCTAssertEqual(PlaybackStreamRoute.resolve(file), .proxied(proxy))
         // T4：播放链路直接传入通道代理 URL 时同样按通道路由（45s 水位）
         XCTAssertEqual(PlaybackStreamRoute.resolve(proxy), .proxied(proxy))
+        XCTAssertEqual(PlaybackStreamRoute.resolve(proxy).startupBufferDuration, 1)
         let watermark = PlaybackStreamRoute.resolve(file).forwardBufferDuration
         XCTAssertEqual(watermark, StreamingMediaChannel.streamingForwardBufferDuration)
         XCTAssertTrue((30.0...60.0).contains(watermark))
         // 远程 URL 保持既有直连行为与 10s 水位
         let remote = try XCTUnwrap(URL(string: "https://example.com/song.m3u8"))
         XCTAssertEqual(PlaybackStreamRoute.resolve(remote), .direct(remote))
+        XCTAssertEqual(PlaybackStreamRoute.resolve(remote).startupBufferDuration, StreamingMediaChannel.remoteForwardBufferDuration)
         XCTAssertEqual(PlaybackStreamRoute.resolve(remote).forwardBufferDuration,
                        StreamingMediaChannel.remoteForwardBufferDuration)
     }
@@ -195,6 +199,83 @@ final class StreamingMediaChannelTests: XCTestCase, @unchecked Sendable {
             deliver: { sink.push($0) }, isCancelled: { true })
         XCTAssertEqual(outcome, .cancelled)
         XCTAssertEqual(sink.all, Data())
+    }
+
+    func testGrowingReadWaitsUntilProducerCompletesThenFinishesAtRealEOF() async throws {
+        try Self.prepareSession()
+        let file = Self.sessionURL("finish-growing.partial")
+        try Data([1, 2]).write(to: file)
+        defer { StreamingMediaChannel.unregister(file: file) }
+        let sink = DataSink()
+        let reader = Task {
+            await StreamingMediaChannel.serveBytes(offset: 0, length: Int.max,
+                source: GrowingFileByteSource(url: file), deliver: { sink.push($0) },
+                isCancelled: { false }, pollNanos: 1_000_000)
+        }
+        let timeout = Task { try await Task.sleep(nanoseconds: 1_000_000_000); reader.cancel() }
+        defer { timeout.cancel() }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(sink.all, Data([1, 2]))
+        XCTAssertNil(StreamingMediaChannel.completedLength(for: file))
+        Self.append(Data([3, 4]), to: file)
+        StreamingMediaChannel.complete(file: file)
+        let outcome = await reader.value
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual(sink.all, Data([1, 2, 3, 4]))
+        XCTAssertEqual(StreamingMediaChannel.completedLength(for: file), 4)
+    }
+
+    func testCompletedFileFinishesRequestsAtAndPastEOFWithoutWaiting() async throws {
+        try Self.prepareSession()
+        let file = Self.sessionURL("finished.partial")
+        let bytes = Data([1, 2, 3, 4])
+        try bytes.write(to: file)
+        StreamingMediaChannel.complete(file: file)
+        let proxy = try XCTUnwrap(StreamingMediaChannel.register(file: file))
+        defer { StreamingMediaChannel.unregister(file: file) }
+        XCTAssertEqual(StreamingMediaChannel.completedLength(for: file), 4,
+                       "Fast producer completion must survive later registration")
+        for offset: Int64 in [0, 2, 4, 9] {
+            let sink = DataSink()
+            let reader = Task {
+                await StreamingMediaChannel.serveBytes(offset: offset, length: Int.max,
+                    source: GrowingFileByteSource(url: file), deliver: { sink.push($0) },
+                    isCancelled: { false }, pollNanos: 1_000_000)
+            }
+            let timeout = Task { try await Task.sleep(nanoseconds: 1_000_000_000); reader.cancel() }
+            let outcome = await reader.value
+            timeout.cancel()
+            XCTAssertEqual(outcome, .completed)
+            XCTAssertEqual(sink.all, offset < 4 ? Data(bytes.dropFirst(Int(offset))) : Data())
+        }
+        StreamingMediaChannel.unregister(file: file)
+        XCTAssertNil(StreamingMediaChannel.fileURL(for: proxy))
+        XCTAssertNil(StreamingMediaChannel.completedLength(for: file))
+    }
+
+    func testTaskCancellationStopsReadWaitingForGrowth() async throws {
+        try Self.prepareSession()
+        let file = Self.sessionURL("cancel-growing.partial")
+        try Data([1]).write(to: file)
+        let reader = Task {
+            await StreamingMediaChannel.serveBytes(offset: 1, length: 10,
+                source: GrowingFileByteSource(url: file), deliver: { _ in XCTFail("No data expected") },
+                isCancelled: { false }, pollNanos: 1_000_000)
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        reader.cancel()
+        let outcome = await reader.value
+        XCTAssertEqual(outcome, .cancelled)
+    }
+
+    func testInvalidRangesFailWithoutTrappingOrDelivering() async {
+        let source = GrowingFileByteSource(url: Self.sessionURL("invalid.partial"))
+        for (offset, length) in [(Int64(-1), 1), (Int64(0), -1)] {
+            let outcome = await StreamingMediaChannel.serveBytes(offset: offset, length: length,
+                source: source, deliver: { _ in XCTFail("Invalid range must not deliver data") },
+                isCancelled: { false })
+            XCTAssertEqual(outcome, .invalidRange)
+        }
     }
 
     func testServeBytesCompletesEmptyRequestWithoutDelivering() async throws {

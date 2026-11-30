@@ -149,7 +149,7 @@ import XCTest
                 },
                 template: { _ in json },
                 concurrency: 1,
-                firstFragmentReady: { signal.fire() })
+                firstFragmentReady: { signal.fire($0) })
             return .init(url: destination, quality: quality)
         }
     }
@@ -191,7 +191,7 @@ import XCTest
                 },
                 template: { _ in json },
                 concurrency: 1,
-                firstFragmentReady: { signal.fire() })
+                firstFragmentReady: { signal.fire($0) })
             return .init(url: destination, quality: quality)
         }
     }
@@ -243,6 +243,7 @@ import XCTest
         XCTAssertFalse(resource.url.isFileURL)
         XCTAssertEqual(downloads.value(), 1, "返回时只应落盘首分片")
         let bytesAtReturn = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        XCTAssertNil(StreamingMediaChannel.completedLength(for: file))
         // 后台续流完成后以真实文件 URL 登记会话缓存
         gate.open()
         let completed = try await awaitCompleted(playback, script: script, backend: backend)
@@ -250,6 +251,7 @@ import XCTest
         XCTAssertEqual(completed.url.resolvingSymlinksInPath(), file.resolvingSymlinksInPath(),
                        "流式产物从一开始就落定最终路径（无改名）")
         let fullBytes = try completed.url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        XCTAssertEqual(StreamingMediaChannel.completedLength(for: file), Int64(fullBytes))
         XCTAssertLessThan(bytesAtReturn, fullBytes, "起播时整曲尚未下载完")
         // 重播命中缓存：零网络等待（不新增准备与下载）
         let replay = try await playback.resolve(script: script, songID: "123", quality: "320k", backend: backend)
@@ -270,6 +272,7 @@ import XCTest
         playback.cancelStreaming(except: "456")
         try await Self.waitUntil { !FileManager.default.fileExists(atPath: file.path) }
         XCTAssertFalse(AppleMusicPlayback.contains(file))
+        XCTAssertNil(StreamingMediaChannel.fileURL(for: resource.url))
         // 重播重新起流：新播放 URL、新的准备（取消后引擎会收尾一个在途分段，
         // 下载计数依赖引擎内部时序，不作断言）
         let again = try await playback.resolve(script: script, songID: "123", quality: "320k", backend: backend)
@@ -297,6 +300,40 @@ import XCTest
         let completed = try await awaitCompleted(playback, script: script, backend: backend)
         XCTAssertTrue(AppleMusicPlayback.contains(completed.url))
         XCTAssertEqual(prepares.value(), 1)
+    }
+
+    func testFastProducerPublishesRealLengthBeforeDelivery() async throws {
+        let playback = AppleMusicPlayback(directory: session, prepare: { _, _, quality, destination, signal in
+            try Data([1, 2, 3, 4]).write(to: destination)
+            signal.fire()
+            return .init(url: destination, quality: quality)
+        })
+        let script = try AppleMusicBackendTests.script()
+        let backend = try XCTUnwrap(AppleMusicBackend(script: script))
+        let resource = try await playback.resolve(script: script, songID: "fast", quality: "320k", backend: backend)
+        let file = StreamingMediaChannel.fileURL(for: resource.url) ?? resource.url
+        try await Self.waitUntil { StreamingMediaChannel.completedLength(for: file) != nil }
+        XCTAssertEqual(StreamingMediaChannel.completedLength(for: file), 4)
+        let replay = try await awaitCompleted(playback, script: script, backend: backend, songID: "fast")
+        XCTAssertEqual(replay.url, file)
+    }
+
+    func testDirectResultClearsUnusedDestinationProgress() async throws {
+        let marker = session.appendingPathComponent("destination.txt")
+        let remote = URL(string: "https://media.example/direct.m4a")!
+        let playback = AppleMusicPlayback(directory: session, prepare: { _, _, quality, destination, _ in
+            StreamingMediaChannel.recordReceivedBytes(128, file: destination)
+            try Data(destination.absoluteString.utf8).write(to: marker)
+            return .init(url: remote, quality: quality)
+        })
+        let script = try AppleMusicBackendTests.script()
+        let backend = try XCTUnwrap(AppleMusicBackend(script: script))
+        let result = try await playback.resolve(script: script, songID: "direct", quality: "320k", backend: backend)
+        XCTAssertEqual(result.url, remote)
+        let destination = try XCTUnwrap(URL(string: String(contentsOf: marker, encoding: .utf8)))
+        XCTAssertEqual(StreamingMediaChannel.receivedByteCount(for: destination), 0)
+        XCTAssertNil(StreamingMediaChannel.completedLength(for: destination))
+        XCTAssertNil(StreamingMediaChannel.proxyURL(for: destination))
     }
 
     // MARK: - T6：下载入库独立整文件准备（FR-010/AC-010/FR-011/AC-011）

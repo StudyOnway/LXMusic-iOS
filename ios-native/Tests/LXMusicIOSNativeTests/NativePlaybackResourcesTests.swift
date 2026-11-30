@@ -31,6 +31,55 @@ private actor DeferredSilenceResult {
 
 final class NativePlaybackResourcesTests: XCTestCase {
     @MainActor
+    func testProxyClockAdvancesWhileFirstFragmentPayloadIsIncomplete() async throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "tone-fragmented", withExtension: "m4a", subdirectory: "Fixtures"))
+        let bytes = try Data(contentsOf: fixture)
+        var offset = 0
+        var mdat: AppleMusicMP4.Box?
+        while offset < bytes.count {
+            let box = try AppleMusicMP4.box(bytes, offset)
+            if box.type == "mdat" { mdat = box; break }
+            offset = box.end
+        }
+        let firstPayload = try XCTUnwrap(mdat)
+        // About two seconds of an eight-second fragment; the original mdat length stays intact.
+        let withheldAt = firstPayload.body + (firstPayload.end - firstPayload.body) / 4
+        let directory = StreamingMediaChannel.controlledCacheRoot().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let growing = directory.appendingPathComponent("incomplete.m4a")
+        try Data(bytes.prefix(withheldAt)).write(to: growing)
+        let format = PlaybackAudioDiagnostics(codec: "AAC", sampleRate: 44100)
+        let proxy = try XCTUnwrap(StreamingMediaChannel.register(file: growing, format: format))
+        let engine = NativePlaybackEngine(loadAudioMetadata: { _ in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            return PlaybackAudioDiagnostics()
+        })
+        defer {
+            engine.onEvent = nil
+            engine.stop()
+            StreamingMediaChannel.unregister(file: growing)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let progressed = expectation(description: "Player clock advances before the first mdat is complete")
+        engine.onFailure = { XCTFail($0) }
+        engine.onEvent = { state, position in
+            guard state == .playing, position > 0.1 else { return }
+            engine.onEvent = nil
+            XCTAssertEqual(engine.audioDiagnostics.sampleRate, format.sampleRate)
+            progressed.fulfill()
+        }
+        engine.playQueue([.init(id: "partial-fragment", title: "Synthetic tone", url: proxy)])
+        await fulfillment(of: [progressed], timeout: 6)
+        XCTAssertEqual(try Data(contentsOf: growing).count, withheldAt)
+        XCTAssertLessThan(withheldAt, firstPayload.end)
+        let output = try FileHandle(forWritingTo: growing)
+        defer { try? output.close() }
+        try output.seekToEnd()
+        try output.write(contentsOf: bytes.dropFirst(withheldAt))
+        StreamingMediaChannel.complete(file: growing)
+    }
+
+    @MainActor
     func testSlowNextSilenceInspectionStillPrerollsAndCrossfadesWithoutLateSeek() async throws {
         let current = try syntheticAudio(seconds: 8)
         let next = try syntheticAudio(seconds: 8)

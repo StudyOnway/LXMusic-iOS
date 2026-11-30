@@ -64,6 +64,19 @@ final class KaraokeLyricsParsingTests: XCTestCase {
         XCTAssertEqual(lyrics.lines[1].words[0].start, 3.5) // 字符串数字宽容
     }
 
+    /// 字级时间换算守卫夹具（T2 排查）：行级 `startTime`/`endTime` 别名字段同样按
+    /// 毫秒换算——无 `time` 时行首取 `startTime`；行尾取 `endTime` 与字尾较大者；
+    /// `time` 存在时优先于 `startTime`。
+    func testParseLxlyricLineLevelStartEndTimeFieldsConvertMilliseconds() throws {
+        let json = #"{"lines":[{"startTime":2000,"endTime":5000,"words":[{"start":2000,"end":2600,"word":"天"}]},"#
+            + #"{"time":8000,"startTime":8500,"endTime":12000,"words":[{"start":8000,"end":9000,"word":"青"}]}]}"#
+        let lyrics = try XCTUnwrap(KaraokeLyrics.parse(lxlyricJSON: json))
+        XCTAssertEqual(lyrics.lines[0].start, 2.0, accuracy: 1e-9) // 无 time → startTime 别名，毫秒 → 秒
+        XCTAssertEqual(lyrics.lines[0].end, 5.0, accuracy: 1e-9) // endTime 覆盖字尾最大值
+        XCTAssertEqual(lyrics.lines[1].start, 8.0, accuracy: 1e-9) // time 优先于 startTime
+        XCTAssertEqual(lyrics.lines[1].end, 12.0, accuracy: 1e-9) // endTime 与字尾取大者
+    }
+
     func testParseLxlyricRejectsMalformedAndEmpty() {
         XCTAssertNil(KaraokeLyrics.parse(lxlyricJSON: "not json"))
         XCTAssertNil(KaraokeLyrics.parse(lxlyricJSON: #"{"lines":[]}"#))

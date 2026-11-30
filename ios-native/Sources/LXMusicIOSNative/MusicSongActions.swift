@@ -14,6 +14,7 @@ private struct MusicSongActions: ViewModifier {
     var removeFromPlaylist: (() -> Void)?
     var didRemove: (() -> Void)?
     @State private var panel: MusicPanel?
+    @State private var browsedLyric: LyricsEntry?
     @State private var confirmRemoval = false
     @State private var failure: String?
     @State private var fileAvailable = true
@@ -53,11 +54,18 @@ private struct MusicSongActions: ViewModifier {
                         case .songInfo(let item): MusicSongInformationScreen(item: item)
                         case .shareFile(let url): MusicAudioFileShare(url: url)
                         case .add: AddSongToPlaylistScreen(store: library, item: item)
-                        case .player: PlayerScreen(session: session, player: session.player, opensWithLyrics: true)
                         default: EmptyView()
                         }
                     }
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { self.panel = nil } } }
+                }.navigationViewStyle(.stack)
+            }
+            .fullScreenCover(item: $browsedLyric, onDismiss: { focused = true }) { entry in
+                NavigationView {
+                    LyricsSheet(session: session, player: session.player, entry: entry)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) { Button("关闭") { browsedLyric = nil } }
+                        }
                 }.navigationViewStyle(.stack)
             }
             .confirmationDialog("从资料库移除《\(item.title)》？", isPresented: $confirmRemoval, titleVisibility: .visible) {
@@ -81,8 +89,7 @@ private struct MusicSongActions: ViewModifier {
     }
 
     private func showLyrics() {
-        if session.pending?.id != item.id, session.playing?.id != item.id { play() }
-        panel = .player(showLyrics: true)
+        browsedLyric = LyricsEntry(item: item, pendingID: session.pending?.id, playingID: session.playing?.id)
     }
 
     private func remove() {

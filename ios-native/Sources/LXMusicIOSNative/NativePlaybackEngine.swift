@@ -114,6 +114,13 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     private var manualSeek = false
     private var seekGeneration = UUID()
     private var transitionTimes: [Double] = []
+    /// T5 缓冲看门狗（FR-203/AC-203）：仅远端项在 `.buffering` 且等待播放时武装；
+    /// 零推进窗口判定见 PlaybackBufferWatchdog 纯逻辑（Linux 单测覆盖两态）。
+    /// 判死链经 failPlayback 走既有失败/恢复路径（C-004 不另起一套）。
+    private var bufferWatchdog = PlaybackBufferWatchdog()
+    private var bufferWatchdogTask: Task<Void, Never>?
+    private var activeStreamRoute: PlaybackStreamRoute?
+    private var startupTiming = AppleMusicStartupTiming()
     private let loadAudioMetadata: @MainActor @Sendable (AVAsset) async -> PlaybackAudioDiagnostics
     private let loadSilenceBounds: @Sendable (URL) async -> MusicSilenceBounds?
     private let preroll: @MainActor (AVPlayer, @escaping @Sendable (Bool) -> Void) -> Void
@@ -235,11 +242,10 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         transitionTimes = []
     }
 
-    private func makePlayer(for item: QueueItem) -> AVPlayer {
+    private func makePlayer(for item: QueueItem, route: PlaybackStreamRoute) -> AVPlayer {
         // T3 流式通道：已注册的流式文件经自定义 scheme 走 AVAssetResourceLoader
         // 供给（AVPlayer 侧 URL 宿主为不透明 token，真实路径不进 URL），
         // 其余项保持既有直连行为；水位策略见 PlaybackStreamRoute.forwardBufferDuration。
-        let route = PlaybackStreamRoute.resolve(item.url)
         let playerItem: AVPlayerItem
         switch route {
         case .proxied(let proxy):
@@ -249,7 +255,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         case .direct(let url):
             playerItem = AVPlayerItem(url: url)
         }
-        playerItem.preferredForwardBufferDuration = route.forwardBufferDuration
+        playerItem.preferredForwardBufferDuration = route.startupBufferDuration
         playerItem.preferredPeakBitRate = 0
         let player = AVPlayer(playerItem: playerItem)
         player.automaticallyWaitsToMinimizeStalling = true
@@ -260,7 +266,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         if preparedItem == item, preparation.player != nil { return }
         cancelPrepared()
         preparedItem = item
-        let player = makePlayer(for: item)
+        let player = makePlayer(for: item, route: PlaybackStreamRoute.resolve(item.url))
         preparation.player = player
         preparation.itemObservation = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
@@ -350,6 +356,7 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     private func play(at index: Int, continuingPrepared: Bool) {
         guard queue.indices.contains(index) else { return }
+        let startupBeganAt = ProcessInfo.processInfo.systemUptime
         currentIndex = index
         let item = queue[index]
         observations.remove()
@@ -367,7 +374,14 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         // 移交同一个播放器，保留已缓冲的音频；只撤销预备阶段的观察者。
         if warmed != nil { preparation.player = nil }
         cancelPrepared()
-        let player = warmed ?? makePlayer(for: item)
+        // T5：路由随项解析并存档，供看门狗按通道选取进展信号（直链=loadedTimeRanges，
+        // 流式通道=受控缓存文件落盘推进）；本地文件不武装看门狗（无网络死链面）。
+        // 换项即解除旧窗口：跳歌/自动切歌可在旧项 buffering 中直入本函数，
+        // 不解除会让新项继承旧窗口且轮询任务随旧 generation 退出。
+        disarmBufferWatchdog()
+        let route = PlaybackStreamRoute.resolve(item.url)
+        activeStreamRoute = route
+        let player = warmed ?? makePlayer(for: item, route: route)
         player.cancelPendingPrerolls()
         self.player = player
         player.volume = 1
@@ -379,6 +393,8 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         silencePending = false
         state = .buffering
         position = player.currentTime().seconds.isFinite ? max(0, player.currentTime().seconds) : 0
+        let startupToken: UUID? = if case .proxied = route { token } else { nil }
+        startupTiming.begin(generation: startupToken, at: startupBeganAt, position: position)
         duration = player.currentItem?.duration.seconds.isFinite == true ? max(0, player.currentItem!.duration.seconds) : 0
         if continuingPrepared {
             preparingAudio = false
@@ -398,6 +414,11 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, generation == token,
                       let seconds = self.player?.currentTime().seconds, seconds.isFinite else { return }
+                if let event = startupTiming.progress(generation: token, at: ProcessInfo.processInfo.systemUptime,
+                    position: seconds, isPlaying: wantsPlayback && !interrupted && !preparingAudio &&
+                        !startingSeek && !seekingResume && pendingSeek == nil && self.player?.timeControlStatus == .playing) {
+                    AppleMusicStreamTiming.emit(phase: event.phase.rawValue, milliseconds: event.milliseconds)
+                }
                 position = max(0, seconds)
                 if let length = self.player?.currentItem?.duration.seconds, length.isFinite, length > 0, duration != length {
                     duration = length
@@ -440,6 +461,9 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
                 guard let self, generation == token else { return }
                 if status == .failed { failPlayback(message, generation: token) }
                 else if status == .readyToPlay {
+                    if let event = startupTiming.itemReady(generation: token, at: ProcessInfo.processInfo.systemUptime) {
+                        AppleMusicStreamTiming.emit(phase: event.phase.rawValue, milliseconds: event.milliseconds)
+                    }
                     prepareAudio(generation: token, initialMetadata: metadata)
                 }
             }
@@ -646,11 +670,15 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     private func prepareAudio(generation token: UUID, initialMetadata: PlaybackAudioDiagnostics? = nil) {
         guard observations.metadataTask == nil, let item = player?.currentItem else { return }
         let asset = item.asset
-        if let initialMetadata { receiveAudioMetadata(initialMetadata, generation: token) }
+        let headerFormat = (asset as? AVURLAsset).flatMap { StreamingMediaChannel.startupFormat(for: $0.url) }
+        if let format = initialMetadata ?? headerFormat { receiveAudioMetadata(format, generation: token) }
         observations.metadataTask = Task { [weak self, loadAudioMetadata] in
             let metadata: PlaybackAudioDiagnostics
             if let initialMetadata { metadata = initialMetadata }
-            else { metadata = await loadAudioMetadata(asset) }
+            else {
+                let measured = await loadAudioMetadata(asset)
+                metadata = measured.sampleRate == nil ? (headerFormat ?? measured) : measured
+            }
             guard !Task.isCancelled, self?.generation == token, self?.state != .failed else { return }
             self?.receiveAudioMetadata(metadata, generation: token)
             let enriched = await Self.enrichAudioMetadata(metadata, asset: asset)
@@ -718,7 +746,10 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         observations.preparationTimeoutTask = nil
         if wantsPlayback && !interrupted {
             configureOutput(requestSampleRate: true, activate: true)
-            player?.play()
+            if case .proxied = activeStreamRoute {
+                // Try available samples now; keep automatic waiting for later underruns.
+                player?.playImmediately(atRate: 1)
+            } else { player?.play() }
         }
     }
 
@@ -726,9 +757,11 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         var info = PlaybackAudioDiagnostics()
         do {
             if let track = try await asset.loadTracks(withMediaType: .audio).first {
-                let bitRate = try? await track.load(.estimatedDataRate)
-                info.estimatedBitRate = bitRate.flatMap { $0.isFinite && $0 > 0 ? Double($0) : nil }
-                if info.estimatedBitRate != nil { info.bitRateSource = "系统音轨估算" }
+                if (asset as? AVURLAsset)?.url.scheme?.lowercased() != StreamingMediaChannel.scheme {
+                    let bitRate = try? await track.load(.estimatedDataRate)
+                    info.estimatedBitRate = bitRate.flatMap { $0.isFinite && $0 > 0 ? Double($0) : nil }
+                    if info.estimatedBitRate != nil { info.bitRateSource = "系统音轨估算" }
+                }
                 if let format = try await track.load(.formatDescriptions).first,
                    let stream = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
                     let codec = PlaybackAudioDiagnostics.codecName(stream.mFormatID)
@@ -746,6 +779,15 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
 
     private static func enrichAudioMetadata(_ metadata: PlaybackAudioDiagnostics, asset: AVAsset) async -> PlaybackAudioDiagnostics {
         var info = metadata
+        if !Task.isCancelled, (asset as? AVURLAsset)?.url.scheme?.lowercased() == StreamingMediaChannel.scheme {
+            // Estimate bitrate after publishing the format needed for hardware configuration.
+            if let track = try? await asset.loadTracks(withMediaType: .audio).first,
+               let bitRate = try? await track.load(.estimatedDataRate), bitRate.isFinite, bitRate > 0 {
+                info.estimatedBitRate = Double(bitRate)
+                info.bitRateSource = "系统音轨估算"
+            }
+            return info
+        }
         // 只跳过流式通道代理 URL（文件增长中，头部启发式不可靠）；本地文件与远程直链是完整来源，走 inspect 富化。
         guard !Task.isCancelled, let url = (asset as? AVURLAsset)?.url,
               StreamingAudioMetadata.headerInspectionApplies(to: url),
@@ -814,6 +856,9 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
         if interrupted { state = .paused; emit(); return }
         switch status {
         case .playing:
+            if case .proxied = activeStreamRoute {
+                player?.currentItem?.preferredForwardBufferDuration = StreamingMediaChannel.streamingForwardBufferDuration
+            }
             state = .playing
         case .waitingToPlayAtSpecifiedRate:
             if fadeTask != nil { cancelPrepared() }
@@ -841,8 +886,67 @@ final class NativePlaybackEngine: NSObject, ObservableObject {
     }
 
     private func emit() {
+        syncBufferWatchdog()
         onEvent?(state, position)
     }
 
+    // MARK: T5 缓冲看门狗（FR-203/AC-203/BR-201）
+
+    /// 随状态快照对齐看门狗武装态：仅远端项 `.buffering` + 等待播放 + 非中断时武装；
+    /// 其余状态（playing/paused/failed/stopped/本地文件）一律解除。
+    private func syncBufferWatchdog() {
+        var eligible = false
+        if state == .buffering, wantsPlayback, !interrupted, let route = activeStreamRoute {
+            if case .direct(let url) = route { eligible = !url.isFileURL }
+            else { eligible = true }
+        }
+        guard eligible else { disarmBufferWatchdog(); return }
+        guard !bufferWatchdog.armed else { return }
+        bufferWatchdog = PlaybackBufferWatchdog()
+        bufferWatchdog.arm(at: ProcessInfo.processInfo.systemUptime)
+        let token = generation
+        bufferWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: UInt64(PlaybackBufferWatchdog.pollInterval * 1_000_000_000)) }
+                catch { return }
+                guard let self, self.generation == token else { return }
+                self.pollBufferWatchdog()
+            }
+        }
+    }
+
+    private func disarmBufferWatchdog() {
+        bufferWatchdog.disarm()
+        bufferWatchdogTask?.cancel()
+        bufferWatchdogTask = nil
+    }
+
+    /// 网络接收与落盘分别采样，整片回退尚未落盘时也能识别持续下载。
+    private func currentBufferProgressSample() -> PlaybackBufferWatchdog.Sample {
+        var sample = PlaybackBufferWatchdog.Sample()
+        if let frontier = player?.currentItem?.loadedTimeRanges.map({ $0.timeRangeValue.end.seconds })
+            .filter({ $0.isFinite }).max(), frontier > 0 {
+            sample.loadedSeconds = frontier
+        }
+        if case .proxied(let proxy) = activeStreamRoute,
+           let file = StreamingMediaChannel.fileURL(for: proxy) {
+            sample.diskBytes = GrowingFileByteSource(url: file).availableByteCount()
+            sample.networkBytes = StreamingMediaChannel.receivedByteCount(for: file)
+        } else if let events = player?.currentItem?.accessLog()?.events {
+            sample.networkBytes = events.reduce(0) { $0 + max(0, $1.numberOfBytesTransferred) }
+        }
+        return sample
+    }
+
+    /// 零推进达 stallTimeout 即以既有失败路径上报（failPlayback → onFailure →
+    /// MusicSession.handlePlaybackFailure 恢复预算机：清 urlCache 条目 → 重取/换源）。
+    private func pollBufferWatchdog() {
+        guard state == .buffering, wantsPlayback, !interrupted, bufferWatchdog.armed else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        bufferWatchdog.observe(currentBufferProgressSample(), at: now)
+        guard bufferWatchdog.stalled(at: now) else { return }
+        disarmBufferWatchdog()
+        failPlayback("网络长时间无数据进展", generation: generation)
+    }
 }
 #endif

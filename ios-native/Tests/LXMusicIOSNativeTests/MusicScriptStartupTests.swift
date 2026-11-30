@@ -93,4 +93,28 @@ import XCTest
         XCTAssertFalse(host.destroyed)
         try store.disable()
     }
+
+    func testHangingColdStartupExpiresAndNextRequestUsesFreshHost() async throws {
+        let file = try await savedStoreFile()
+        var hosts = [StartupHost]()
+        let store = MusicScriptStore(file: file, timeout: 50_000_000) {
+            let host = StartupHost()
+            host.holdStartup = hosts.isEmpty
+            hosts.append(host)
+            return host
+        }
+        do {
+            _ = try await store.lyric(for: item)
+            XCTFail("Hanging startup should expire")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, MusicSourceResolveDeadline.timeoutMessage)
+        }
+        XCTAssertEqual(hosts.count, 1)
+        XCTAssertTrue(hosts[0].destroyed)
+        let lyric = try await store.lyric(for: item)
+        XCTAssertEqual(lyric, "[00:01]text")
+        XCTAssertEqual(hosts.count, 2)
+        XCTAssertFalse(hosts[1].destroyed)
+        try store.disable()
+    }
 }

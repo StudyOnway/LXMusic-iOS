@@ -545,14 +545,14 @@ static JSValue *LXZlibValue(JSValue *arg, BOOL compressing) {
   });
 }
 
-// 上游 destroy 缺陷规避（规约 §1.3 注）：立即失效（后续 sendAction 丢弃，≡false 语义），
-// JSContext 在引擎队列上异步销毁；死循环悬挂时调用方不被阻塞（E2-02 判据，§3.4）。
+// 立即失效，不等待脚本返回；上下文仍在引擎队列释放，避免与执行中的 JS 并发访问。
+// shortcut: JSC 公共 API 无法终止死循环，旧上下文随执行线程保留；需硬回收时更换可中断的引擎。
 - (void)invalidateAndTeardown {
   _cancelled.store(true, std::memory_order_relaxed);
   dispatch_async(_queue, ^{
     for (dispatch_source_t timer in self->_timers.allValues) dispatch_source_cancel(timer);
     [self->_timers removeAllObjects];
-    self->_ctx = nil; // JSContext 仅在本队列释放
+    self->_ctx = nil;
   });
 }
 

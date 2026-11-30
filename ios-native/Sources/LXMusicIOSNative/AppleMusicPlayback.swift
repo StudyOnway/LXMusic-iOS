@@ -9,9 +9,9 @@ import Foundation
     /// 首分片就绪信号（引用语义）：prepare 在首分片完整落盘时经 `fire()` 触发恰好
     /// 一次（引擎侧保证），播放层据此提前交付播放资源并继续后台续流。
     final class FirstFragmentSignal: @unchecked Sendable {
-        private let handler: @Sendable () -> Void
-        init(handler: @escaping @Sendable () -> Void) { self.handler = handler }
-        func fire() { handler() }
+        private let handler: @Sendable (PlaybackAudioDiagnostics?) -> Void
+        init(handler: @escaping @Sendable (PlaybackAudioDiagnostics?) -> Void) { self.handler = handler }
+        func fire(_ format: PlaybackAudioDiagnostics? = nil) { handler(format) }
     }
     /// 流式准备闭包：闭包返回即整曲流完（HLS 返回落定最终路径的 destination，直连
     /// 媒体立即返回远程 URL，不触发信号）。
@@ -40,17 +40,21 @@ import Foundation
     private let prepare: Prepare
     private let prepareDownload: DownloadPrepare
     private let byteLimit: Int
+    /// 源解析截止（FR-201）：等首分片/成品的交付在截止内未发生即按源解析失败退还等待者。
+    private let resolveDeadline: UInt64
     private var completedBytes = 0
     private var cached = [Key: Resource]()
     private var pending = [Key: Work]()
 
     init(directory: URL? = nil, byteLimit: Int = 2 * 1024 * 1024 * 1024,
+         resolveDeadline: UInt64 = MusicSourceResolveDeadline.nanoseconds,
          prepare: @escaping Prepare = AppleMusicPlayback.prepareMedia,
          prepareDownload: @escaping DownloadPrepare = AppleMusicPlayback.prepareDownloadMedia) {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("LXAppleAudio", isDirectory: true)
         self.directory = directory ?? base.appendingPathComponent(UUID().uuidString, isDirectory: true)
         self.byteLimit = byteLimit
+        self.resolveDeadline = resolveDeadline
         self.prepare = prepare
         self.prepareDownload = prepareDownload
         if directory == nil {
@@ -77,7 +81,7 @@ import Foundation
     /// 就绪时返回通道代理 URL（真实路径只进通道注册表，代理 URL 永不进缓存注册表），
     /// 整曲后台续流完成后以真实文件 URL 登记缓存。重复/并发解析沿用等待者去重；
     /// 下载入库走独立整文件准备（download），不共享、不等待此工作。
-    func resolve(script: MusicScript, songID: String, quality: String, backend: AppleMusicBackend) async throws -> Resource {
+    func resolve(script: MusicScript, songID: String, quality: String, backend: AppleMusicBackend, timeout remaining: UInt64? = nil) async throws -> Resource {
         try Task.checkCancellation()
         let key = Key(source: script.id, code: script.code, song: songID, quality: quality)
         // 重播命中：返回登记的真实文件 URL（零网络等待）。播放路由仍走 T3 通道
@@ -101,6 +105,15 @@ import Foundation
         }
         // 首分片已交付的在途流：后来者直接拿同一播放资源（路径自始落定，不改名）。
         if let early = work.early { return early }
+        // 解析截止（FR-201）：deadline 内未交付即按源解析失败退还该等待者（截止错误非取消——
+        // 衔接负缓存与池轮换）；交付前失去全部等待者沿用既有 release/drop 路径取消在途流并清理，
+        // 不留下永久 pending。正常交付或取消时计时器随 defer 撤销（已触发者经 waiter 归属校验自愈）。
+        let deadline = min(resolveDeadline, remaining ?? resolveDeadline)
+        let timer = Task { [weak self] in
+            try await Task.sleep(nanoseconds: deadline)
+            self?.release(key, workID: work.id, waiter: waiter, error: MusicScriptError("音源响应超时。"))
+        }
+        defer { timer.cancel() }
         // 注册与取消除 MainActor 串行化（withCheckedThrowingContinuation 的转换体同步执行）。
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -193,18 +206,25 @@ import Foundation
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             do {
                 // 首分片已落盘：注册通道（稳定最终路径）并向播放等待者交付代理 URL。
-                let signal = FirstFragmentSignal {
+                let signal = FirstFragmentSignal { format in
                     Task { @MainActor in
-                        owner?.deliver(key: key, workID: id, destination: destination, quality: quality)
+                        owner?.deliver(key: key, workID: id, destination: destination, quality: quality, format: format)
                     }
                 }
-                let result = try await prepare(backend, songID, quality, destination, signal)
+                let result = try await MusicScriptHTTP.$receivedBytes.withValue({ count in
+                    StreamingMediaChannel.recordReceivedBytes(count, file: destination)
+                }) {
+                    try await prepare(backend, songID, quality, destination, signal)
+                }
                 try Task.checkCancellation()
+                if result.url == destination { StreamingMediaChannel.complete(file: destination) }
+                else { StreamingMediaChannel.unregister(file: destination) }
                 await owner?.settle(key: key, workID: id, result: result, destination: destination)
             } catch {
                 // 先摘除登记并退还等待者（失败显式报错，不静默吞错），再兜底清理产物；
                 // 流式引擎的 defer 亦会在任务失败时删除未完成产物。
                 await owner?.fail(key: key, workID: id, error: error)
+                StreamingMediaChannel.unregister(file: destination)
                 try? FileManager.default.removeItem(at: destination)
             }
         }
@@ -213,9 +233,9 @@ import Foundation
 
     /// 首分片就绪：有播放等待者时注册通道代理（受控目录之外退回真实路径，仅测试环境）
     /// 并交付播放资源；无等待者（已全部取消）不注册。
-    private func deliver(key: Key, workID: UUID, destination: URL, quality: String) {
+    private func deliver(key: Key, workID: UUID, destination: URL, quality: String, format: PlaybackAudioDiagnostics?) {
         guard var work = pending[key], work.id == workID, work.early == nil, !work.live.isEmpty else { return }
-        let resource = Resource(url: StreamingMediaChannel.register(file: destination) ?? destination, quality: quality)
+        let resource = Resource(url: StreamingMediaChannel.register(file: destination, format: format) ?? destination, quality: quality)
         work.early = resource
         let live = work.live
         work.live = [:]
@@ -227,6 +247,7 @@ import Foundation
     private func settle(key: Key, workID: UUID, result: Resource, destination: URL) {
         guard let work = pending[key], work.id == workID else {
             if result.url.isFileURL, !Self.completed.contains(result.url) {
+                StreamingMediaChannel.unregister(file: result.url)
                 try? FileManager.default.removeItem(at: result.url)
             }
             return
@@ -246,6 +267,7 @@ import Foundation
                 cached[key] = result
             } catch {
                 failure = error
+                StreamingMediaChannel.unregister(file: destination)
                 try? FileManager.default.removeItem(at: destination)
             }
         }
@@ -259,11 +281,12 @@ import Foundation
         resume(Array(work.live.values), nil, error)
     }
 
-    private func release(_ key: Key, workID: UUID, waiter: UUID) {
+    /// 等待者退出（取消或解析截止）：按给定错误退还；交付前失去全部等待者即取消流并清理。
+    private func release(_ key: Key, workID: UUID, waiter: UUID, error: Error = CancellationError()) {
         guard var work = pending[key], work.id == workID else { return }
         let liveDrop = work.live.removeValue(forKey: waiter)
         if let liveDrop {
-            liveDrop.resume(throwing: CancellationError())
+            liveDrop.resume(throwing: error)
             // 交付前失去全部等待者即取消流并清理（交付后的续流不再受等待者影响）。
             if work.early == nil, work.live.isEmpty {
                 drop(key: key, work: work)
@@ -291,7 +314,10 @@ import Foundation
     nonisolated private static func prepareMedia(_ backend: AppleMusicBackend, _ songID: String,
                                                  _ quality: String, _ destination: URL,
                                                  _ firstFragmentReady: FirstFragmentSignal) async throws -> Resource {
+        // T2 分相计时：url 阶段（媒体地址解析）在本层打点，引擎内阶段经注入回调接线。
+        let urlStart = DispatchTime.now()
         let media = try await backend.media(songID: songID, quality: quality)
+        AppleMusicStreamTiming.emit(phase: "url", milliseconds: AppleMusicStreamTiming.milliseconds(since: urlStart))
         guard media.isHLS else {
             try await backend.validateDirect(media)
             return Resource(url: media.url, quality: media.quality)
@@ -300,7 +326,8 @@ import Foundation
         try await AppleMusicStreamingPreparation.prepare(url: media.url, quality: media.quality, destination: destination,
             load: { try await backend.load(url: $0, range: $1, limit: $2) },
             template: { try await backend.template(media: media, uri: $0) },
-            firstFragmentReady: { firstFragmentReady.fire() })
+            firstFragmentReady: { firstFragmentReady.fire($0) },
+            timing: { AppleMusicStreamTiming.emit(phase: $0, milliseconds: $1) })
         return Resource(url: destination, quality: media.quality)
     }
 

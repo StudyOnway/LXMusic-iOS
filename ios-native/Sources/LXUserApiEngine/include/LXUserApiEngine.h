@@ -41,7 +41,7 @@ typedef void (^LXUserApiEventHandler)(NSDictionary<NSString *, id> *body);
 - (void)sendAction:(NSString *)action info:(nullable NSString *)info;
 
 /// destroy（UserApiModule.java:81-88 对应物）：规避上游缺陷（规约 §1.3 注）——
-/// 立即失效引擎（后续 sendAction 丢弃），JSContext 在引擎队列上异步销毁，不阻塞调用方。
+/// 立即失效引擎（后续 sendAction 丢弃），不阻塞调用方；上下文在脚本返回后由引擎队列释放。
 - (void)invalidateAndTeardown;
 
 @end

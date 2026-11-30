@@ -20,3 +20,21 @@ then encryption using the original MIT QQMusicDecoder `DESHelper.cs` at commit
 Kugou fixture: UTF-8 KRC text, zlib compression, cyclic protocol XOR and `krc1` prefix.
 The fixed DES vector in `KaraokeLyricsTests.swift` independently encrypts bytes 0...15
 with that original C# implementation; it is not computed by the C code under test.
+
+`kugou-krc-translated-*` adds a synthetic `[language:]` translation track to the
+KRC fixture. Its encrypted counterpart uses the same zlib/XOR/`krc1` format and
+tests decryption plus translation extraction without requesting a live service.
+
+## Incremental fMP4 playback fixture
+
+`tone-fragmented.m4a` is an original synthesized 440 Hz, eight-second mono tone,
+AAC 44.1 kHz at 64 kbit/s, generated with:
+
+```sh
+ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=8 -c:a aac -b:a 64k -movflags empty_moov+default_base_moof+frag_keyframe -frag_duration 8000000 -f mp4 tone-fragmented.m4a
+```
+
+The first fragment spans about eight seconds. The Apple-only native playback test
+withholds three quarters of its mdat to test player-clock progress before the
+fragment is complete. That assertion requires an Apple test host; Linux tests and
+ffprobe validation do not execute AVFoundation or measure acoustic output.

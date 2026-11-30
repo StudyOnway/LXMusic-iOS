@@ -16,6 +16,8 @@ struct KaraokeLine: Equatable, Sendable {
     let end: Double
     let text: String
     let words: [KaraokeWord]
+    /// 行自带官方译文：lxlyric `translatedLyric`（脚本通道）、酷狗 krc 翻译块
+    /// （`trans,` 变体 / `[language:]` 标签，T9/FR-304）。其余格式恒 nil。
     let translation: String?
 
     /// 行内逐字点亮插值（FR-034，时间驱动）：播放进度 ≥ 字起始即点亮（含正在演唱的
@@ -24,11 +26,26 @@ struct KaraokeLine: Equatable, Sendable {
         guard position.isFinite else { return Array(repeating: false, count: words.count) }
         return words.map { position >= $0.start }
     }
+
+    /// 同行换译文（解析器装配用；字级数据保持）。
+    func with(translation: String) -> KaraokeLine {
+        KaraokeLine(start: start, end: end, text: text, words: words, translation: translation)
+    }
 }
 
 struct KaraokeLyrics: Equatable, Sendable {
     /// 按 `start` 升序。
     let lines: [KaraokeLine]
+
+    /// 字级行自带官方译文 → 行级翻译轨（时刻 = 行起始；FR-304 统一取词入口，与逐行
+    /// 直连轨同型，消费见 LyricOfficialTranslation）。空白译文视为无翻译。
+    var translationTrack: [BuiltinLyrics.LyricLine] {
+        lines.compactMap { line in
+            guard let translation = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !translation.isEmpty else { return nil }
+            return BuiltinLyrics.LyricLine(time: line.start, text: translation)
+        }
+    }
 }
 
 extension KaraokeLyrics {
@@ -58,19 +75,25 @@ extension KaraokeLyrics {
     }
 
     /// krc `content` 明文：`content,行起始ms,时长ms` 行 + 随后 `相对ms,时长ms,0,字`
-    /// 行（字时刻相对行首，字文本可含逗号）；`trans,`/`roma,` 块及其字行跳过；
+    /// 行（字时刻相对行首，字文本可含逗号）；`trans,` 块的 `相对ms,时长ms,0,译文` 行
+    /// 并入其归属 content 行的 `translation`（T9/FR-304 翻译块消费），`roma,` 块仍跳过；
     /// `[offset:±ms]` 与 LRC 同向（有效时刻 = 原时刻 − offset，正 = 提前）；
     /// 行首可粘连多个元数据标签（`[krc:9][timedelta:0][language:/…]`）。
     /// （2026-11-22 实测：QQ 直连解密产物是 XML qrc（parse(qrc:)），非本格式。）
     static func parse(krc text: String) -> KaraokeLyrics? {
         var offset = 0.0 // 毫秒
         var lines: [KaraokeLine] = []
+        var lineOrdinals: [Int] = [] // 与 lines 一一对应：各行来自第几个 content 块
+        var contentOrdinal = 0
+        var translationsByOrdinal: [Int: [String]] = [:] // trans 块译文按归属 content 序号收集
         var current: (start: Double, end: Double, words: [KaraokeWord])? // 秒
         var inAuxiliaryBlock = false // trans/roma 的字行不算内容字
+        var auxiliaryIsTranslation = false // trans 块的字行按译文收集，roma 块仍跳过
         func flush() {
             guard let done = current, !done.words.isEmpty else { current = nil; return }
             lines.append(KaraokeLine(start: done.start, end: done.end, text: done.words.map(\.word).joined(),
                                      words: done.words, translation: nil))
+            lineOrdinals.append(contentOrdinal)
             current = nil
         }
         for raw in textLines(text) {
@@ -83,10 +106,16 @@ extension KaraokeLyrics {
             let fields = line.components(separatedBy: ",")
             if fields.first == "content", fields.count >= 3, let start = Double(fields[1]), let duration = Double(fields[2]) {
                 flush()
+                contentOrdinal += 1
                 current = ((start - offset) / 1_000, (start + duration - offset) / 1_000, [])
                 inAuxiliaryBlock = false
-            } else if fields.first == "trans" || fields.first == "roma" {
+                auxiliaryIsTranslation = false
+            } else if fields.first == "trans" {
                 inAuxiliaryBlock = true
+                auxiliaryIsTranslation = true
+            } else if fields.first == "roma" {
+                inAuxiliaryBlock = true
+                auxiliaryIsTranslation = false
             } else if var building = current, !inAuxiliaryBlock, fields.count >= 4,
                       let wordOffset = Double(fields[0]), let wordDuration = Double(fields[1]), Double(fields[2]) != nil {
                 let word = fields[3...].joined(separator: ",")
@@ -94,10 +123,19 @@ extension KaraokeLyrics {
                 building.words.append(KaraokeWord(start: building.start + wordOffset / 1_000,
                                                   end: building.start + (wordOffset + wordDuration) / 1_000, word: word))
                 current = building
+            } else if inAuxiliaryBlock, auxiliaryIsTranslation, fields.count >= 4, Double(fields[2]) != nil {
+                let translation = fields[3...].joined(separator: ",") // 译文可含逗号
+                if !translation.isEmpty { translationsByOrdinal[contentOrdinal, default: []].append(translation) }
             }
         }
         flush()
-        return assembled(lines)
+        // 译文按归属 content 序号并入对应行（无字被丢弃的块不影响其余行对齐）。
+        let translated = lines.enumerated().map { index, line -> KaraokeLine in
+            let translation = (translationsByOrdinal[lineOrdinals[index]] ?? []).joined()
+            guard !translation.isEmpty else { return line }
+            return line.with(translation: translation)
+        }
+        return assembled(translated)
     }
 
     /// 网易 yrc 明文：`{"t":..,"c":[..]}` 元数据行跳过；`[行起始ms,时长ms](字ms,时长ms,0)字`
@@ -122,11 +160,17 @@ extension KaraokeLyrics {
 
     /// 酷狗 kwlrc 明文（已解密 KRC，LDDC krc2mdata 同语义）：`[tag:value]` 元数据标签 +
     /// `[行起始ms,时长ms]<相对ms,时长ms,0>字`（字时刻相对行首）；无字标记行整行回退为
-    /// 单字；`[offset:±ms]` 与 LRC 同向。
+    /// 单字；`[offset:±ms]` 与 LRC 同向；`[language:base64JSON]` 标签的 type 1 项（逐行
+    /// 翻译）按行序并入各行 `translation`（T9/FR-304，翻译条目可短于行数，缺行/空白为 nil）。
     static func parse(kwlrc text: String) -> KaraokeLyrics? {
         var offset = 0.0 // 毫秒
         var lines: [KaraokeLine] = []
+        var translations: [String?]? = nil
         for raw in textLines(text) {
+            if translations == nil, let tagged = languageTagTranslations(raw) {
+                translations = tagged
+                continue
+            }
             guard let front = bracketTimelineFront(raw, offset: &offset), !front.content.isEmpty else { continue }
             let words = markerWordPairs(in: front.content, marker: "<", relativeLineStart: front.start)
             if words.isEmpty { // 整行回退为单字（LDDC 同语义）
@@ -136,7 +180,36 @@ extension KaraokeLyrics {
                 lines.append(KaraokeLine(start: front.start, end: front.end, text: words.map(\.word).joined(), words: words, translation: nil))
             }
         }
-        return assembled(lines)
+        guard let lyrics = assembled(lines) else { return nil }
+        guard let translations else { return lyrics }
+        let translated = lyrics.lines.enumerated().map { index, line -> KaraokeLine in
+            guard index < translations.count,
+                  let translation = translations[index]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !translation.isEmpty else { return line }
+            return line.with(translation: translation)
+        }
+        return KaraokeLyrics(lines: translated)
+    }
+
+    /// `[language:base64JSON]` 标签的逐行翻译（`{"content":[{"type":1,"lyricContent":
+    /// [["译文行1"],…]}]}`；每行取首个非空文本，条目可为字符串或字符串数组，缺失为 nil；
+    /// LDDC krc2mdata 同语义按行序对齐）。非该标签/解码失败/无 type 1 项返回 nil。
+    private static func languageTagTranslations(_ line: String) -> [String?]? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("[language:"), trimmed.hasSuffix("]") else { return nil }
+        let encoded = String(trimmed.dropFirst("[language:".count).dropLast())
+        guard let data = Data(base64Encoded: encoded),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let content = root["content"] as? [[String: Any]] else { return nil }
+        for language in content where language["type"] as? Int == 1 {
+            let rows = (language["lyricContent"] as? [Any] ?? []).map { row -> String? in
+                if let text = row as? String { return text }
+                if let variants = row as? [Any] { return variants.compactMap { $0 as? String }.first { !$0.isEmpty } }
+                return nil
+            }
+            if rows.contains(where: { $0 != nil }) { return rows }
+        }
+        return nil
     }
 
     /// QQ qrc 明文（已解密 XML，实测取证 2026-11-22）：取 `LyricType="1"` 的 LyricContent

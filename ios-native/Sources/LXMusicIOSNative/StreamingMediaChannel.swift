@@ -10,20 +10,12 @@ import Glibc
 // Range 供给、路由/水位策略），在 Linux host 以 swift test 覆盖；Darwin 侧的
 // AVAssetResourceLoaderDelegate 见 StreamingMediaResourceLoader.swift。
 //
-// 选型（AVAssetResourceLoaderDelegate，否决本地 HTTP 服务）：
-// 1. 流式输出的字节总长在所有分片下载完成前不可知；HTTP 206 Range 必须携带
-//    确定总长的 Content-Range，本地服务无法诚实地支持 seek，名义总长又会破坏
-//    HTTP 的响应体长度框架。
-// 2. ResourceLoader 的 loading request 按 requestedOffset/Length 逐块应答
-//    （respond(with:) 可多次、按当前可得长度供给），无响应体总长框架约束，
-//    "暂无数据则等待增长"语义可以诚实表达。
-// 3. 进程内通道免去 socket/端口/生命周期与 ATS（InfoPlist）面；C-001 的白名单
-//    即本注册表：只有受控缓存目录 Caches/LXAppleAudio/<会话>/ 内的文件可注册，
-//    AVPlayer 侧 URL 的宿主是不透明 UUID token，真实路径不进任何 URL 字符串。
+// 进程内通道按请求区间供给已有数据，并等待生产端继续写入。
+// 注册表仅接受 Caches/LXAppleAudio/<会话>/ 内的路径，代理 URL 使用不透明 token。
 //
 // 增长文件读取语义（明确约定并测试）：
 // - 请求起点已有数据：按当前可得长度分块应答（≤ maxChunkSize），满足请求长度
-//   后完成；请求区间尚未写到的部分等待增长（流式中途读到当前 EOF 属正常态）。
+//   或抵达生产完成后的 EOF 即完成；生产期间读到当前 EOF 时等待增长。
 // - 文件被删除（T2 失败/取消即删 partial）：供给以 fileGone 终止，加载请求以
 //   错误完成 → AVPlayerItem 失败 → 引擎既有失败路径接管。
 // - 无数据级超时：缓冲不足表现为原生卡顿（waitingToPlayAtSpecifiedRate），
@@ -33,19 +25,15 @@ import Glibc
 enum StreamingMediaChannel {
     /// 代理 URL 的自定义 scheme（同 MusicSilenceRangeLoader 的 lx-silence 惯例）。
     static let scheme = "lx-stream"
-    /// 名义总长：流式总长不可知，按远超会话空间上限（AppleMusicPlayback
-    /// byteLimit 2GiB）的名义值应答 contentLength；真实读取位置由 fMP4 的
-    /// moov/moof 链决定，seek 与播放时长不受名义值影响。
+    /// 生产期间的名义总长；完成后改用登记的真实长度。
     static let nominalContentLength: Int64 = 4 * 1024 * 1024 * 1024
-    /// 前向缓冲水位：SPEC 要求 30–60s 区间，取 45s（实现参数）。
-    /// preferredForwardBufferDuration 仅对流式（含渐进式网络播放）生效，
-    /// 通道项经自定义 scheme 供给即属此类（Apple 文档）。
+    /// 向播放器请求的前向缓冲时长；实际缓冲行为由 AVPlayer 决定。
     static let streamingForwardBufferDuration: TimeInterval = 45
     /// 既有远程直连项水位（保持 T17 行为不变）。
     static let remoteForwardBufferDuration: TimeInterval = 10
     /// 单块应答上限；大区间按此分块，供给端逐块等待磁盘可得数据。
     static let maxChunkSize = 1_048_576
-    /// 等待增长的轮询间隔：分片到达节奏为秒级，50ms 轮询开销可忽略。
+    /// 等待文件增长的轮询间隔。
     static let growthPollNanos: UInt64 = 50_000_000
 
     /// 受控缓存根：Caches/LXAppleAudio（与 AppleMusicPlayback 的会话目录同源）。
@@ -64,11 +52,11 @@ enum StreamingMediaChannel {
     }
 
     /// 注册流式文件并返回代理 URL；同一路径复用同一 token。注册即白名单。
-    static func register(file: URL) -> URL? {
+    static func register(file: URL, format: PlaybackAudioDiagnostics? = nil) -> URL? {
         guard isControlledCacheFile(file) else { return nil }
         let standard = file.standardizedFileURL
         let token = registry.token(for: standard.path) ?? UUID().uuidString
-        registry.add(token: token, file: standard)
+        registry.add(token: token, file: standard, format: format)
         return proxyURL(token: token)
     }
 
@@ -82,7 +70,33 @@ enum StreamingMediaChannel {
     static func fileURL(for proxy: URL) -> URL? {
         guard proxy.scheme?.lowercased() == scheme, proxy.path == "/media", let token = proxy.host
         else { return nil }
-        return registry.file(forToken: token)
+        return registry.entry(forToken: token)?.file
+    }
+
+    static func startupFormat(for proxy: URL) -> PlaybackAudioDiagnostics? {
+        guard proxy.scheme == scheme, proxy.path == "/media", let token = proxy.host else { return nil }
+        return registry.entry(forToken: token)?.format
+    }
+
+    static func recordReceivedBytes(_ count: Int, file: URL) {
+        registry.recordReceivedBytes(count, path: file.standardizedFileURL.path)
+    }
+
+    static func receivedByteCount(for file: URL) -> Int64 {
+        registry.receivedByteCount(path: file.standardizedFileURL.path)
+    }
+
+    static func complete(file: URL) {
+        guard let length = GrowingFileByteSource(url: file).availableByteCount() else { return }
+        registry.complete(path: file.standardizedFileURL.path, length: length)
+    }
+
+    static func completedLength(for file: URL) -> Int64? {
+        registry.completedLength(path: file.standardizedFileURL.path)
+    }
+
+    static func unregister(file: URL) {
+        registry.remove(path: file.standardizedFileURL.path)
     }
 
     private static func proxyURL(token: String) -> URL? {
@@ -101,22 +115,24 @@ enum StreamingMediaChannel {
         case completed
         case cancelled
         case fileGone
+        case invalidRange
     }
 
     /// 顺序供给 [offset, offset+length) 区间：已有数据立即分块应答，未写到的
     /// 部分轮询等待增长；文件消失返回 fileGone，isCancelled 为真（loading
-    /// request 被播放器取消）返回 cancelled。无超时——卡顿与续播由 AVPlayer
-    /// 原生缓冲语义承担。
+    /// request 被播放器取消）返回 cancelled；生产完成后抵达真实 EOF 即完成。
     static func serveBytes(offset: Int64, length: Int, source: GrowingFileByteSource,
                            deliver: @escaping @Sendable (Data) -> Void,
                            isCancelled: @escaping @Sendable () -> Bool,
                            pollNanos: UInt64 = growthPollNanos) async -> ServeOutcome {
-        precondition(offset >= 0 && length >= 0, "供给区间无效。")
+        guard offset >= 0, length >= 0 else { return .invalidRange }
         var sent: Int64 = 0
         while sent < Int64(length) {
             if isCancelled() { return .cancelled }
             guard let available = source.availableByteCount() else { return .fileGone }
-            let position = offset + sent
+            let (position, overflow) = offset.addingReportingOverflow(sent)
+            guard !overflow else { return .invalidRange }
+            if let end = completedLength(for: source.url), position >= end { return .completed }
             if position < available {
                 let want = min(Int64(length) - sent, available - position, Int64(maxChunkSize))
                 if let chunk = source.read(offset: position, maxLength: Int(want)) {
@@ -137,22 +153,53 @@ enum StreamingMediaChannel {
 /// 全部字段访问在 lock 内，@unchecked Sendable 仅豁免编译器核验。
 private final class StreamingMediaRegistry: @unchecked Sendable {
     private let lock = NSLock()
-    private var filesByToken: [String: URL] = [:]
+    typealias Entry = (file: URL, format: PlaybackAudioDiagnostics?)
+    private var filesByToken: [String: Entry] = [:]
     private var tokensByPath: [String: String] = [:]
+    private var networkBytesByPath: [String: Int64] = [:]
+    private var completedLengths: [String: Int64] = [:]
+
+    func complete(path: String, length: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        completedLengths[path] = length
+    }
+
+    func completedLength(path: String) -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        return completedLengths[path]
+    }
+
+    func remove(path: String) {
+        lock.lock(); defer { lock.unlock() }
+        if let token = tokensByPath.removeValue(forKey: path) { filesByToken.removeValue(forKey: token) }
+        networkBytesByPath.removeValue(forKey: path)
+        completedLengths.removeValue(forKey: path)
+    }
+
+    func recordReceivedBytes(_ count: Int, path: String) {
+        guard count > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        networkBytesByPath[path, default: 0] += Int64(count)
+    }
+
+    func receivedByteCount(path: String) -> Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return networkBytesByPath[path, default: 0]
+    }
 
     func token(for path: String) -> String? {
         lock.lock(); defer { lock.unlock() }
         return tokensByPath[path]
     }
 
-    func file(forToken token: String) -> URL? {
+    func entry(forToken token: String) -> Entry? {
         lock.lock(); defer { lock.unlock() }
         return filesByToken[token]
     }
 
-    func add(token: String, file: URL) {
+    func add(token: String, file: URL, format: PlaybackAudioDiagnostics?) {
         lock.lock(); defer { lock.unlock() }
-        filesByToken[token] = file
+        filesByToken[token] = (file, format ?? filesByToken[token]?.format)
         tokensByPath[file.path] = token
     }
 }
@@ -196,6 +243,11 @@ enum PlaybackStreamRoute: Equatable {
         if url.scheme?.lowercased() == StreamingMediaChannel.scheme { return .proxied(url) }
         if let proxy = StreamingMediaChannel.proxyURL(for: url) { return .proxied(proxy) }
         return .direct(url)
+    }
+
+    var startupBufferDuration: TimeInterval {
+        if case .proxied = self { return 1 }
+        return forwardBufferDuration
     }
 
     var forwardBufferDuration: TimeInterval {

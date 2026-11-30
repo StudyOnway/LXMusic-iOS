@@ -183,16 +183,26 @@ final class BuiltinLyricsTimedLinesTests: XCTestCase {
         Int(((line.time ?? -999) * 1000).rounded())
     }
 
-    func testTimedLinesPeelsTagsSortsAndTakesFirstTagOfMultiTagLine() {
+    func testTimedLinesPeelsTagsSortsAndExpandsMultiTagLine() {
         let lines = BuiltinLyrics.timedLines(from: "[00:05.100]晚\r\n[01:02.03]早\n[00:01.000][00:09.500]双标签\n[00:03]中")
-        // 时间戳剥掉只留文本；乱序行按时间升序；多标签行取首个时间（1.000 而非 9.500）。
-        XCTAssertEqual(lines.map(\.text), ["双标签", "中", "晚", "早"])
-        XCTAssertEqual(lines.map(ms), [1_000, 3_000, 5_100, 62_030])
+        // 时间戳剥掉只留文本；乱序行按时间升序；多标签行展开为多行同文本（各标签时间生效，
+        // 上游 lrc-file-parser 2.5.0 语义）；无小数标签保留为时间行（上游会丢弃，我们不跟随）。
+        XCTAssertEqual(lines.map(\.text), ["双标签", "中", "晚", "双标签", "早"])
+        XCTAssertEqual(lines.map(ms), [1_000, 3_000, 5_100, 9_500, 62_030])
     }
 
-    func testTimedLinesKeepsOriginalOrderForEqualTimes() {
-        let lines = BuiltinLyrics.timedLines(from: "[00:01]后\n[00:01]前")
-        XCTAssertEqual(lines.map(\.text), ["后", "前"])
+    /// 重复副歌多标签：每个标签展开一行同文本，歌词文件无需重复正文（上游 2.1.0 起语义）。
+    func testTimedLinesExpandsRepeatedChorusMultiTags() {
+        let lines = BuiltinLyrics.timedLines(from: "[00:10][01:10][02:10]副歌\n[00:11][01:11]副歌二")
+        XCTAssertEqual(lines.map(\.text), ["副歌", "副歌二", "副歌", "副歌二", "副歌"])
+        XCTAssertEqual(lines.map(ms), [10_000, 11_000, 70_000, 71_000, 130_000])
+    }
+
+    /// 同刻合并只保留该时刻首个文本：上游按时刻并入 extendedLyrics，本模型无扩展行概念 → 后续文本不保留。
+    func testTimedLinesMergesSameInstantLinesKeepingFirstText() {
+        XCTAssertEqual(BuiltinLyrics.timedLines(from: "[00:01]后\n[00:01]前").map(\.text), ["后"])
+        XCTAssertEqual(BuiltinLyrics.timedLines(from: "[00:05][00:05]重复").map(\.text), ["重复"])
+        XCTAssertEqual(BuiltinLyrics.timedLines(from: "[00:02.00]厘\n[00:02.000]毫").map(\.text), ["厘"])
     }
 
     func testTimedLinesSortsTimedFirstAndAppendsPlainLines() {
@@ -204,10 +214,16 @@ final class BuiltinLyricsTimedLinesTests: XCTestCase {
 
     func testTimedLinesReusesLegacyColonTimestampRepair() {
         // 冒号毫秒按 lrc-file-parser 语义修复（2 位=厘秒、3 位=毫秒）；4 段标签上游丢弃 → 静态原样。
-        // 时间行按时间升序（B=0s、F=12.34s、A=83.45s），4 段标签行无时间附尾。
-        let lines = BuiltinLyrics.timedLines(from: "[01:23:45]A\n[00:00:00]B\n[0:12:34]F\n[00:01:02:03]H")
-        XCTAssertEqual(lines.map(\.text), ["B", "F", "A", "[00:01:02:03]H"])
-        XCTAssertEqual(lines.map(ms), [0, 12_340, 83_450, -999_000])
+        // 时间行按时间升序（B=0s、F=12.34s、毫=12.345s、A=83.45s），4 段标签行无时间附尾。
+        let lines = BuiltinLyrics.timedLines(from: "[01:23:45]A\n[00:00:00]B\n[0:12:34]F\n[00:12:345]毫\n[00:01:02:03]H")
+        XCTAssertEqual(lines.map(\.text), ["B", "F", "毫", "A", "[00:01:02:03]H"])
+        XCTAssertEqual(lines.map(ms), [0, 12_340, 12_345, 83_450, -999_000])
+    }
+
+    /// 厘秒（2 位 ×10）与毫秒（3 位原值）文件按十进制位权解释，同一时刻值（lrc-file-parser 2.5.0 分数语义）。
+    func testTimedLinesParsesCentisecondAndMillisecondFiles() {
+        XCTAssertEqual(BuiltinLyrics.timedLines(from: "[00:01.00]甲\n[00:02.50]乙\n[00:03.06]丙").map(ms), [1_000, 2_500, 3_060])
+        XCTAssertEqual(BuiltinLyrics.timedLines(from: "[00:01.000]甲\n[00:02.500]乙\n[00:03.060]丙").map(ms), [1_000, 2_500, 3_060])
     }
 
     func testTimedLinesTreatsTimestamplessTextAsStaticAndDropsBlankLines() {
@@ -221,12 +237,12 @@ final class BuiltinLyricsTimedLinesTests: XCTestCase {
         XCTAssertEqual(lines.map(ms), [1_000, 3_000])
     }
 
-    /// LRC 全局偏移标签：有效时间 = 原时间 − offset/1000（正=提前），只取首个，作用于全部时间行。
+    /// LRC 全局偏移标签：有效时间 = 原时间 − offset/1000（正=提前），只取首个，作用于全部时间标签。
     func testTimedLinesAppliesPositiveOffsetToEveryTimeLine() {
         let lines = BuiltinLyrics.timedLines(from: "[offset:+500]\n[00:10]A\n[00:05.000][00:09]B\n[00:20.500]C")
-        // 正偏移提前显示：每条时间行减 0.5s（含多标签行的首时间），排序随修正后的时间。
-        XCTAssertEqual(lines.map(\.text), ["B", "A", "C"])
-        XCTAssertEqual(lines.map(ms), [4_500, 9_500, 20_000])
+        // 正偏移提前显示：多标签行展开后的每个时间都减 0.5s，排序随修正后的时间。
+        XCTAssertEqual(lines.map(\.text), ["B", "B", "A", "C"])
+        XCTAssertEqual(lines.map(ms), [4_500, 8_500, 9_500, 20_000])
     }
 
     func testTimedLinesAppliesNegativeAndUnsignedOffset() {

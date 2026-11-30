@@ -71,7 +71,7 @@ extension UserApiEngineHost: MusicScriptHosting {}
     /// 返回 (value, type, lxlyric)：musicUrl 的 type 是协议协商档，预载脚本通常回填请求值，
     /// 不能据此证明内容编码；lyric 回包无 type，置 nil。`lxlyric` 为 lyric 回包里官方
     /// 预留的字级歌词 JSON 字段（FR-033 脚本通道），老音源不回传该字段时置 nil。
-    func resolve(_ action: String, item: CatalogItem, quality: String = "128k") async throws -> (value: String, type: String?, lxlyric: String?) {
+    func resolve(_ action: String, item: CatalogItem, quality: String = "128k", timeout remaining: UInt64? = nil) async throws -> (value: String, type: String?, lxlyric: String?) {
         let site = item.site.rawValue
         guard item.kind == .song, !item.key.isEmpty else { throw MusicScriptError("请选择歌曲。") }
         guard let capability = sources[site], (capability["actions"] as? [String])?.contains(action) == true else {
@@ -88,7 +88,7 @@ extension UserApiEngineHost: MusicScriptHosting {}
         let key = UUID().uuidString
         let data: Object = ["source": site, "action": action, "info": ["type": type, "musicInfo": MusicScriptWire.musicInfo(item)] as Object]
         let envelope = try MusicScriptWire.encode(["requestKey": key, "data": data])
-        let json = try await exchange(key) { host.sendAction(action: "request", info: envelope) }
+        let json = try await exchange(key, timeout: remaining) { host.sendAction(action: "request", info: envelope) }
         let reply = try MusicScriptWire.decode(json)
         guard reply["status"] as? Bool == true else { throw MusicScriptError(reply["errorMessage"] as? String ?? "请求失败。") }
         guard let result = reply["result"] as? Object, result["source"] as? String == site,
@@ -96,6 +96,10 @@ extension UserApiEngineHost: MusicScriptHosting {}
               let value = data[action == "musicUrl" ? "url" : "lyric"] as? String,
               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MusicScriptError("音源返回了无效或空的结果。") }
         return (value, data["type"] as? String, data["lxlyric"] as? String)
+    }
+
+    func declaresLyrics(for site: MusicSite) -> Bool {
+        (sources[site.rawValue]?["actions"] as? [String])?.contains("lyric") == true
     }
 
     /// 该源 init 握手声明的站点可用音质集合（供 store 同源降档链在声明集合内降档，BR-002）；
@@ -111,10 +115,10 @@ extension UserApiEngineHost: MusicScriptHosting {}
         }
     }
 
-    private func exchange(_ key: String, send: () -> Void) async throws -> String {
+    private func exchange(_ key: String, timeout remaining: UInt64? = nil, send: () -> Void) async throws -> String {
         let timer = Task {
-            try await Task.sleep(nanoseconds: timeout)
-            pending.removeValue(forKey: key)?.resume(throwing: MusicScriptError("音源响应超时。"))
+            try await Task.sleep(nanoseconds: min(timeout, remaining ?? timeout))
+            pending.removeValue(forKey: key)?.resume(throwing: MusicScriptError(MusicSourceResolveDeadline.timeoutMessage))
         }
         defer { timer.cancel() }
         return try await withTaskCancellationHandler {
@@ -128,16 +132,22 @@ extension UserApiEngineHost: MusicScriptHosting {}
         }
     }
 
-    func stop() {
+    /// 重建时以截止错误恢复请求，避免把源故障误判为用户取消。
+    func stop(inFlightError: Error = CancellationError()) {
         guard !stopped else { return }
         stopped = true
         host.onScriptAction = nil
         host.destroy()
         startup?.cancel()
-        for waiter in pending.values { waiter.resume(throwing: CancellationError()) }
+        for waiter in pending.values { waiter.resume(throwing: inFlightError) }
         pending.removeAll()
         for task in requests.values { task.cancel() }
         requests.removeAll()
+    }
+
+    /// 立即注销宿主并恢复等待者；原生上下文在旧脚本返回后回收。
+    func destroyForRebuild() {
+        stop(inFlightError: MusicScriptError(MusicSourceResolveDeadline.timeoutMessage))
     }
 
     /// Wait until requests already accepted by this session have delivered a response.

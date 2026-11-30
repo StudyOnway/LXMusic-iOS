@@ -13,6 +13,12 @@ private final class ScriptURLProtocol: URLProtocol {
         let url = request.url!
         let body: String
         switch url.lastPathComponent {
+        case "lyric":
+            XCTAssertEqual(url.path, "/music/lyric")
+            XCTAssertEqual(request.httpMethod, "POST")
+            let bodyData = request.httpBody.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }
+            XCTAssertEqual(bodyData, ["source": "am", "musicId": "123"])
+            body = #"{"code":200,"data":{"lyric":"[00:01]fixture"}}"#
         case "radio.js": body = Self.code
         case "not-js": body = "<html>Not a script</html>"
         default: body = #"{"code":0,"url":"https://media.example/track.mp3"}"#
@@ -59,6 +65,11 @@ private final class ScriptURLProtocol: URLProtocol {
                            "result": ["source": site, "action": action, "data": data] as Object])
     }
     func destroy() { destroyed = true }
+}
+
+/// 解析完成探针（MainActor 域内读写）：观测解析是否在截止观测窗内落定。
+private final class SettleProbe {
+    var settled = false
 }
 
 @MainActor final class MusicScriptStoreTests: XCTestCase {
@@ -331,6 +342,18 @@ private final class ScriptURLProtocol: URLProtocol {
         XCTAssertEqual(sent, 0)
     }
 
+    func testAMMusicURLOnlySourceFetchesLyricsBeforeAnyPlaybackRequest() async throws {
+        let host = ScriptTestHost()
+        host.site = "am"
+        host.actions = ["musicUrl"]
+        let store = MusicScriptStore(file: try location(), http: http()) { host }
+        try await store.enable(AppleMusicBackendTests.script())
+        host.sent = { _, _ in XCTFail("Unexpected script or playback request") }
+        let item = CatalogItem(site: .am, kind: .song, key: "123", title: "Fixture")
+        let text = try await store.lyric(for: item)
+        XCTAssertEqual(text, "[00:01]fixture")
+    }
+
     // MARK: am 失败归因与换源（am-script-resolve T3：FR-005/BR-002/AC-006）
     // 后端业务失败（HTTP 500 / 200 但无可用 URL）由桩宿主按脚本侧真实行为模拟（status:false +
     // 脚本错误文案）；断言上层走既有档链穷尽 → 源名归因 → 池轮换路径，对 am 无任何特判。
@@ -457,6 +480,169 @@ private final class ScriptURLProtocol: URLProtocol {
         let retried = try await store.musicURLInfo(for: candidateY, quality: "hires", negativeCache: cache)
         XCTAssertEqual(asked, [6, 4]) // (Y,S1) 已失败零请求；(Y,S2) 成功组合未入缓存，一次复用
         XCTAssertEqual(retried.source.id, pool[1].id)
+    }
+
+    /// FR-201（JS 分支）：悬挂源在注入截止内判失败并推进轮换——截止错误非取消，负缓存记录、
+    /// 池轮换与既有归因契约衔接不变（会话 onCancel→CancellationError 既有取消语义不受影响）。
+    func testHangingScriptSourceFailsWithinInjectedDeadlineAndAdvancesRotation() async throws {
+        var hosts = [ScriptTestHost]()
+        let store = MusicScriptStore(file: try location(), timeout: 100_000_000) {
+            let host = ScriptTestHost(); hosts.append(host); return host
+        }
+        let pool = try [script("S1"), script("S2")]
+        for source in pool { try await store.enable(source) }
+        let cache = MusicSourceNegativeCache()
+        var asked = [0, 0]
+        let entry = item, peer = hosts[1]
+        hosts[0].sent = { _, _ in asked[0] += 1 } // 悬挂：不回包，等截止
+        peer.sent = { _, request in
+            asked[1] += 1
+            peer.reply(request, value: "https://media.example/failover.flac", type: self.tier(of: request))
+        }
+        let probe = SettleProbe()
+        let resolution = Task { [probe] in
+            defer { probe.settled = true }
+            return try await store.musicURLInfo(for: entry, quality: "320k", negativeCache: cache)
+        }
+        for _ in 0..<300 where !probe.settled { try await Task.sleep(nanoseconds: 10_000_000) } // ≤3s 观测窗（截止 0.1s）
+        guard probe.settled else { XCTFail("悬挂源未在截止内判失败并推进轮换"); return }
+        let resolved = try await resolution.value
+        XCTAssertEqual(resolved.source.id, pool[1].id) // 截止推进池轮换
+        XCTAssertTrue(cache.hasFailed(itemID: item.id, sourceID: pool[0].id)) // 负缓存按既有语义记录
+        XCTAssertEqual(asked, [1, 1]) // 悬挂源单档一次，不重复请求
+    }
+
+    /// FR-201：源解析硬截止生产常量为 15s——JS 会话交换默认超时与 am 原生解析截止统一引用
+    /// 此常量（原 JS 默认 20s 收敛为 15s；测试路径用注入短截止，生产值由本用例锁定）。
+    func testResolveDeadlineProductionConstantIsFifteenSeconds() {
+        XCTAssertEqual(MusicSourceResolveDeadline.nanoseconds, 15_000_000_000)
+    }
+
+    func testQualityTiersShareOneSourceDeadline() async throws {
+        let host = ScriptTestHost()
+        host.qualities = ["flac", "320k"]
+        let store = MusicScriptStore(file: try location(), timeout: 400_000_000) { host }
+        try await store.enable(script("Test"))
+        var calls = 0
+        host.sent = { _, request in
+            calls += 1
+            if self.tier(of: request) == "flac" {
+                Task {
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                    host.event("response", ["requestKey": request["requestKey"]!, "status": false,
+                                            "errorMessage": "No FLAC"])
+                }
+            }
+        }
+        let started = DispatchTime.now().uptimeNanoseconds
+        do { _ = try await store.musicURLInfo(for: item, quality: "flac"); XCTFail("Source should expire") }
+        catch { XCTAssertEqual(error.localizedDescription, MusicSourceResolveDeadline.timeoutMessage) }
+        XCTAssertEqual(calls, 2)
+        XCTAssertLessThan(DispatchTime.now().uptimeNanoseconds - started, 600_000_000,
+                          "Lower quality must use the remaining source budget")
+    }
+
+    // MARK: 截止引擎自动重建（FR-202/AC-202，T4）
+    // 截止/挂起类失败销毁并重建该源 JS 引擎（新串行队列＋新 JSContext）：旧引擎宿主销毁、
+    // 在途请求立即失败、后续请求走全新引擎；用户取消与普通业务失败不重建。
+
+    /// 重建决策纯逻辑：仅截止/挂起类失败（非取消「音源响应超时。」）触发；用户取消与
+    /// 普通业务失败（解析无结果、脚本报错）及非脚本错误域不重建。
+    func testEngineRebuildDecisionMatchesOnlyDeadlineHangFailures() {
+        XCTAssertTrue(MusicScriptStore.triggersEngineRebuild(MusicScriptError(MusicSourceResolveDeadline.timeoutMessage)))
+        XCTAssertFalse(MusicScriptStore.triggersEngineRebuild(CancellationError())) // 取消=用户行为
+        XCTAssertFalse(MusicScriptStore.triggersEngineRebuild(MusicScriptError("音源返回了无效或空的结果。")))
+        XCTAssertFalse(MusicScriptStore.triggersEngineRebuild(MusicScriptError("请求失败。")))
+        XCTAssertFalse(MusicScriptStore.triggersEngineRebuild(URLError(.timedOut)))
+    }
+
+    /// AC-202（态一）：截止后同源再请求走全新引擎——旧引擎宿主销毁，重建出的新引擎应答后续请求。
+    func testDeadlineRebuildsEngineAndNextRequestUsesFreshEngine() async throws {
+        var hosts = [ScriptTestHost]()
+        let store = MusicScriptStore(file: try location(), timeout: 100_000_000) {
+            let host = ScriptTestHost(); hosts.append(host); return host
+        }
+        let source = try script("挂死源")
+        try await store.enable(source)
+        hosts[0].sent = { _, _ in } // 悬挂：不回包，等截止
+        let probe = SettleProbe()
+        let resolution = Task { [probe] in
+            defer { probe.settled = true }
+            return try await store.musicURL(for: item, quality: "320k")
+        }
+        for _ in 0..<300 where !probe.settled { try await Task.sleep(nanoseconds: 10_000_000) } // ≤3s 观测窗（截止 0.1s）
+        guard probe.settled else { XCTFail("截止未判失败"); return }
+        do { _ = try await resolution.value; XCTFail("截止应失败") }
+        catch { XCTAssertEqual(error.localizedDescription, MusicSourceResolveDeadline.timeoutMessage) }
+        XCTAssertTrue(hosts[0].destroyed) // 旧引擎宿主已销毁（新队列＋新 JSContext 的前置）
+        for _ in 0..<300 where hosts.count < 2 { try await Task.sleep(nanoseconds: 10_000_000) } // 等重建
+        XCTAssertEqual(hosts.count, 2) // 重建出全新引擎
+        hosts[0].sent = { _, _ in XCTFail("已销毁引擎不应再收到请求") }
+        var freshAnswered = false
+        hosts[1].sent = { _, request in
+            freshAnswered = true
+            hosts[1].reply(request, value: "https://media.example/fresh.flac", type: self.tier(of: request))
+        }
+        let url = try await store.musicURL(for: item, quality: "320k")
+        XCTAssertTrue(freshAnswered) // 后续请求由新引擎应答
+        XCTAssertEqual(url.absoluteString, "https://media.example/fresh.flac")
+    }
+
+    /// AC-202（态二）：重建瞬间在途请求全部立即失败——不悬挂、不再烧后续档；错误为非取消
+    /// 截止语义（上层按既有源失败语义处理，不误判为用户取消）。
+    func testRebuildMomentFailsAllInFlightRequestsImmediately() async throws {
+        var hosts = [ScriptTestHost]()
+        let store = MusicScriptStore(file: try location(), timeout: 100_000_000) {
+            let host = ScriptTestHost()
+            if hosts.isEmpty { host.qualities = ["320k", "flac"] } // 两档：证明在途不再试余档
+            hosts.append(host); return host
+        }
+        let source = try script("挂死源")
+        try await store.enable(source)
+        var asked = 0
+        hosts[0].sent = { _, _ in asked += 1 } // 悬挂：不回包
+        let probeA = SettleProbe(), probeB = SettleProbe()
+        let entry = item
+        let first = Task { [probeA] in
+            defer { probeA.settled = true }
+            return try await store.musicURL(for: entry, quality: "flac24bit") // 首试 flac→320k 两档
+        }
+        let second = Task { [probeB] in
+            defer { probeB.settled = true }
+            return try await store.musicURL(for: entry, quality: "flac24bit")
+        }
+        for _ in 0..<300 where !(probeA.settled && probeB.settled) { try await Task.sleep(nanoseconds: 10_000_000) }
+        guard probeA.settled && probeB.settled else { XCTFail("重建瞬间在途请求未立即失败"); return }
+        for resolution in [first, second] {
+            do { _ = try await resolution.value; XCTFail("在途请求应以失败返回") }
+            catch { XCTAssertEqual(error.localizedDescription, MusicSourceResolveDeadline.timeoutMessage) } // 非取消语义
+        }
+        XCTAssertEqual(asked, 2) // 每请求恰一次：重建瞬间余档不再试已停机引擎
+        XCTAssertTrue(hosts[0].destroyed) // 旧引擎宿主已销毁
+        for _ in 0..<300 where hosts.count < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(hosts.count, 2) // 重建照常进行
+    }
+
+    func testDisableDuringLowerTierKeepsCancellationAfterEarlierBusinessFailure() async throws {
+        let host = ScriptTestHost()
+        host.qualities = ["flac", "320k"]
+        let store = MusicScriptStore(file: try location()) { host }
+        let source = try script("Test")
+        try await store.enable(source)
+        let lowerTier = expectation(description: "lower tier entered")
+        host.sent = { _, request in
+            if self.tier(of: request) == "flac" {
+                host.event("response", ["requestKey": request["requestKey"]!, "status": false,
+                                        "errorMessage": "No FLAC"])
+            } else {
+                lowerTier.fulfill()
+            }
+        }
+        let work = Task { try await store.musicURL(for: item, quality: "flac") }
+        await fulfillment(of: [lowerTier], timeout: 2)
+        try store.disable()
+        do { _ = try await work.value; XCTFail("Disabled request should cancel") }
+        catch { XCTAssertTrue(error is CancellationError) }
     }
 
     /// FR-011/BR-002（AC-006）：am 源穷尽——localizedDescription 保持底层原因（既有契约），

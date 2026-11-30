@@ -80,8 +80,20 @@ struct AppleMusicBackend: Sendable {
         return url
     }
 
+    func lyric(songID: String, timeout: TimeInterval) async throws -> String {
+        guard Self.validSongID(songID) else { throw AppleMusicBackendError.invalidResponse }
+        let object = try await post(try endpoint("/music/lyric"), body: ["source": "am", "musicId": songID], timeout: timeout)
+        guard let data = object["data"] as? [String: Any], let text = data["lyric"] as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw BuiltinLyricsError.noLyrics }
+        return text
+    }
+
+    private static func validSongID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 64 && id.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
     func media(songID: String, quality: String) async throws -> AppleMusicMedia {
-        guard !songID.isEmpty, songID.count <= 64, songID.allSatisfy({ $0.isASCII && $0.isNumber }),
+        guard Self.validSongID(songID),
               ["128k", "320k", "flac", "hires", "atmos"].contains(quality) else {
             throw AppleMusicBackendError.invalidResponse
         }
@@ -92,7 +104,7 @@ struct AppleMusicBackend: Sendable {
         let returned = object["quality"] as? String ?? quality
         guard returned == quality else { throw AppleMusicBackendError.qualityMismatch }
         let adamID = object["adamId"] as? String ?? (object["adamId"] as? NSNumber)?.stringValue ?? songID
-        guard !adamID.isEmpty, adamID.count <= 64, adamID.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+        guard Self.validSongID(adamID) else {
             throw AppleMusicBackendError.invalidResponse
         }
         let keyEndpoint = try (object["keyEndpoint"] as? String).flatMap { $0.isEmpty ? nil : try endpoint($0) }
@@ -118,21 +130,26 @@ struct AppleMusicBackend: Sendable {
     }
 
     func validateDirect(_ media: AppleMusicMedia) async throws {
-        let data = try await load(url: media.url, range: 0..<(2 * 1024 * 1024), limit: 2 * 1024 * 1024)
+        let probe = 64 * 1024, limit = 2 * 1024 * 1024
+        var data = try await load(url: media.url, range: 0..<probe, limit: probe)
         var offset = 0
-        while offset <= data.count - 8 {
-            let box = try AppleMusicMP4.box(data, offset)
-            if box.type == "moov" {
-                _ = try AppleMusicMP4.initialization(Data(data.prefix(box.end)), quality: media.quality, encrypted: false)
-                return
+        while true {
+            while offset <= data.count - 8, let box = try? AppleMusicMP4.box(data, offset) {
+                if box.type == "moov" {
+                    _ = try AppleMusicMP4.initialization(Data(data.prefix(box.end)), quality: media.quality, encrypted: false)
+                    return
+                }
+                offset = box.end
             }
-            offset = box.end
+            guard data.count == probe else { break }
+            let tail = try await load(url: media.url, range: probe..<limit, limit: limit - probe)
+            data.append(tail)
         }
         throw AppleMusicBackendError.invalidResponse
     }
 
-    private func post(_ url: URL, body: [String: String]) async throws -> [String: Any] {
-        var request = MusicScriptHTTP.defaultRequest(try endpoint(url.absoluteString), timeout: 45)
+    private func post(_ url: URL, body: [String: String], timeout: TimeInterval = 45) async throws -> [String: Any] {
+        var request = MusicScriptHTTP.defaultRequest(try endpoint(url.absoluteString), timeout: timeout)
         request.httpMethod = "POST"
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

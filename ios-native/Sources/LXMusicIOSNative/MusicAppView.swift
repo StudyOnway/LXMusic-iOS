@@ -22,9 +22,7 @@ private final class MusicRemoteCommands {
 enum MusicPanel: Identifiable {
     case scripts, settings, downloads, add(CatalogItem), playlists, album(CatalogItem)
     case fileImport(URL), shareFile(URL), songInfo(CatalogItem)
-    /// 播放页（T12）：showLyrics=打开即呈现歌词覆盖层（结果行「歌词」动作入口）；
-    /// 覆盖层开关状态仍由播放页持有（LyricsVisibilityBridge），此处只传打开意图。
-    case player(showLyrics: Bool)
+    case player
     /// 播放页底部行的待播清单入口（T3）；面板本体见 MusicQueuePanel.swift（T4）。
     case queue
     var id: String {
@@ -35,7 +33,7 @@ enum MusicPanel: Identifiable {
         case .fileImport(let url): "file-import:\(url.standardizedFileURL.absoluteString)"
         case .settings: "settings"
         case .downloads: "downloads"
-        case .player(let showLyrics): showLyrics ? "player:lyrics" : "player"
+        case .player: "player"
         case .add(let item): "add:\(item.id)"
         case .playlists: "playlists"
         case .album(let item): "album:\(item.id)"
@@ -468,7 +466,7 @@ final class MusicSession: ObservableObject {
             guard !item.key.hasPrefix("local:"), item.fields["sharedPlaybackURL"] == nil,
                   allowSourceSwitch, preferences.autoSwitchSource else {
                 pending = nil
-                reportPlaybackError("无法播放「\(item.title)」：\(MusicFallbackNotice.attributed(error))")
+                reportPlaybackError("无法播放「\(item.title)」：\(MusicPlaybackFailure.atSite(MusicFallbackNotice.attributed(error), site: item.site))")
                 return
             }
             await switchSource(for: item, quality: quality, originalError: error)
@@ -484,9 +482,11 @@ final class MusicSession: ObservableObject {
         if let shared = MusicStreamShare.playbackURL(for: item) { return MusicPlaybackResource(url: shared) }
         if item.fields["sharedPlaybackURL"] != nil { throw MusicLibraryError.invalidURL }
         let sourceIDs = cacheSourceIDs
-        if startFrom == nil, let cached = urlCache.entry(for: item, quality: quality, sourceIDs: sourceIDs),
-           MusicLinkValidator.classify(cached.url).isPlayable {
-            return MusicPlaybackResource(url: cached.url, quality: cached.type, sourceID: cached.sourceID)
+        // T5：urlCache 优先命中判定提取为 PlaybackCachedLinkGate（Linux 单测覆盖
+        // 死链不复用）；看门狗判死链清缓存后本判定返回 nil，重解析落回脚本重取。
+        if startFrom == nil, let cached = PlaybackCachedLinkGate.resource(from: urlCache, item: item,
+                                                                          quality: quality, sourceIDs: sourceIDs) {
+            return cached
         }
         let resolved = try await scripts.musicURLInfo(for: item, quality: quality,
             allowRotation: preferences.autoSwitchSource, startingFrom: startFrom, markAsUsed: false,
@@ -590,16 +590,17 @@ final class MusicSession: ObservableObject {
                                    isShared: item.fields["sharedPlaybackURL"] != nil,
                                    allowSwitch: preferences.autoSwitchSource)
         resumePosition = MusicPlaybackRecovery.landingResume(breakpoint: breakpoint, action: action)
+        urlCache.clear(item: item)
+        if item.site == .am { AppleMusicPlayback.shared.invalidate(songID: item.key) }
+        cancelPreparation()
         guard let action else {
             let detail = item.fields["sharedPlaybackURL"] == nil
                 ? MusicPlaybackFailure.explain(message) : "分享链接可能已过期，请重新获取分享链接。"
-            reportPlaybackError("无法播放「\(item.title)」：\(detail)")
+            reportPlaybackError("无法播放「\(item.title)」：\(MusicPlaybackFailure.atSite(detail, site: item.site))")
             return
         }
-        urlCache.clear(item: item)
         if action == .reload { play(item, in: queue, allowSourceSwitch: true) }
         else {
-            cancelPreparation()
             playTask?.cancel()
             pendingQueue = queue
             pending = item
@@ -792,20 +793,13 @@ final class MusicSession: ObservableObject {
         didSet { UserDefaults.standard.set(lyricOffsetSeconds, forKey: "music.lyricOffsetSeconds") }
     }
 
-    /// 播放页同步歌词：整段歌词 → 带时间的歌词行（时间戳已剥掉）→ 应用全局手动
-    /// 校准（T22）。成功与失败都按 item.id 缓存**未校准的原始行**避免反复请求；偏移
-    /// 只在返回时应用，改校准无需失效缓存即立即生效（覆盖层 task(id:) 含偏移，变化
-    /// 即重装配）。关页导致的取消不算失败，重开再试。
+    /// 缓存未校准的有效行。请求失败或取消后，再次打开可以重试。
     func lyricLines(for item: CatalogItem) async -> [BuiltinLyrics.LyricLine]? {
-        if lyricCache[item.id] == nil {
-            do {
-                lyricCache[item.id] = .success(BuiltinLyrics.timedLines(from: try await lyrics(item)))
-            } catch {
-                guard !Task.isCancelled else { return nil }
-                lyricCache[item.id] = .failure(error)
-            }
-        }
-        guard let lines = try? lyricCache[item.id]?.get() else { return nil }
+        if let cached = lyricCache[item.id] { return LyricSource.applying(offset: lyricOffsetSeconds, to: cached) }
+        guard let text = try? await lyrics(item), !Task.isCancelled else { return nil }
+        let lines = BuiltinLyrics.timedLines(from: text)
+        guard !lines.isEmpty else { return nil }
+        lyricCache[item.id] = lines
         return LyricSource.applying(offset: lyricOffsetSeconds, to: lines)
     }
 
@@ -883,7 +877,7 @@ struct MusicAppView: View {
                     case .fileImport(let url): MusicFileImportScreen(url: url).id(url)
                     case .settings: MusicPreferencesView(preferences: session.preferences)
                     case .downloads: MusicDownloadManagementView(downloads: session.albums.downloads)
-                    case .player(let showLyrics): PlayerScreen(session: session, player: session.player, opensWithLyrics: showLyrics)
+                    case .player: PlayerScreen(session: session, player: session.player)
                     case .add(let item): AddSongToPlaylistScreen(store: session.library, item: item)
                     case .playlists: MusicPlaylistManagementView(store: session.library)
                     case .album(let item): CatalogDetailScreen(item: item)
@@ -988,7 +982,7 @@ struct MusicMiniPlayer: View {
     var body: some View {
         AdaptiveActionStack(spacing: 4) {
             if let item {
-                Button { returnToTitle = true; session.panel = .player(showLyrics: false) } label: {
+                Button { returnToTitle = true; session.panel = .player } label: {
                     HStack(spacing: 8) {
                         if !size.isAccessibilityCategory {
                             MusicArtwork(item: item, cachedFile: session.library.artworkLocation(for: item), size: 36)
@@ -1069,10 +1063,7 @@ private struct TransportButton: View {
 struct PlayerScreen: View {
     @ObservedObject var session: MusicSession
     let player: NativePlaybackEngine
-    /// 打开即呈现歌词覆盖层（T12 结果行「歌词」动作）；覆盖层开合仍走歌词开关/桥。
-    let opensWithLyrics: Bool
     @AppStorage("music.playMode") private var playMode = "list"
-    /// 使用 State 保留对象身份，不订阅其变化。
     @State private var lyricsBridge = LyricsVisibilityBridge()
     @State private var sharingFile: URL?
     @AccessibilityFocusState private var optionsFocused: Bool
@@ -1091,9 +1082,6 @@ struct PlayerScreen: View {
                 }
                 .accessibilityElement(children: .contain)
             }
-        }
-        .onAppear {
-            if opensWithLyrics { lyricsBridge.isVisible = true }
         }
         .navigationTitle("正在播放")
         .navigationBarTitleDisplayMode(.inline)
@@ -1160,11 +1148,8 @@ struct PlayerScreen: View {
             .accessibilityFocused($optionsFocused)
     }
 
-    // MARK: 同步歌词已迁入 LyricsArea（T5 起为覆盖层，见 MusicLyricsOverlay.swift）；
-    //  载入/错误在 PlaybackStatusArea；传输控制在 TransportArea。
 }
 
-/// 上部区域替换歌词/曲目信息，不替换同级播放控制区域。
 private struct PlayerContentArea: View {
     @ObservedObject var session: MusicSession
     let player: NativePlaybackEngine
@@ -1260,8 +1245,6 @@ private struct PlaybackStatusArea: View {
 /// ①进度条行（细进度条；下方双端点时间——左已播 m:ss、右剩余 −m:ss，徽标居中）
 /// → ②传输三键（播放暂停居中放大）→ ③系统音量条（44pt 交互区）
 /// → ④底部三钮（歌词/输出/待播清单）+ 状态小字；独立观察 player 只重算本容器。
-/// 歌词开关经 LyricsVisibilityBridge 桥接（只读快照+触发闭包），本容器不持有
-/// 歌词状态，开合时不因上部容器分支切换而重建。
 private struct PlayerControlHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
@@ -1302,8 +1285,6 @@ private struct TransportArea: View {
     @AccessibilityFocusState private var queueFocused: Bool
     /// 进度行音质徽标的数据源（封面/歌名所在条目）。
     let item: CatalogItem
-    /// 歌词开合桥：按钮着色态经只读闭包获取、开关经闭包回调触发
-    /// （状态真相在上部容器，见 LyricsVisibilityBridge）。
     let lyrics: LyricsVisibilityBridge
 
     /// 定时状态收敛成控制区末尾的一行小字，无内容时不显示。

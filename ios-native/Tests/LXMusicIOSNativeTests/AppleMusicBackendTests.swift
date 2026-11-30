@@ -67,6 +67,24 @@ final class AppleMusicBackendTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(AppleMusicBackend.matchesContentRange("bytes 10-12/13", requested: 10..<14, count: 3))
     }
 
+    func testDirectValidationFetchesOnlyTheFirst64KiBForFrontLoadedMetadata() async throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "tone-fragmented", withExtension: "m4a", subdirectory: "Fixtures"))
+        let bytes = try Data(contentsOf: fixture)
+        for prefix in [Data(), try AppleMusicMP4.make("free", [Data(repeating: 0, count: 65536)])] {
+            let data = prefix + bytes + Data(repeating: 0, count: 65536)
+            let backend = try XCTUnwrap(AppleMusicBackend(script: Self.script(), transport: { request, limit in
+                let start = limit == 65536 ? 0 : 65536
+                XCTAssertTrue(start == 0 || !prefix.isEmpty, "Small headers should finish in one request")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Range"), "bytes=\(start)-\(start + limit - 1)")
+                let end = min(start + limit, data.count)
+                return (Data(data[start..<end]), HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: nil,
+                    headerFields: ["Content-Range": "bytes \(start)-\(end - 1)/\(data.count)"])!)
+            }))
+            let url = try XCTUnwrap(URL(string: "https://cdn.example/audio"))
+            try await backend.validateDirect(.init(url: url, kind: "direct", adamID: "123", quality: "320k", keyEndpoint: nil))
+        }
+    }
+
     func testErrorsDoNotEchoServerMessagesOrSignedAddresses() async throws {
         let backend = try XCTUnwrap(AppleMusicBackend(script: Self.script(), transport: { request, _ in
             let data = Data(#"{"code":500,"message":"synthetic-key https://private.example/?token=secret"}"#.utf8)
