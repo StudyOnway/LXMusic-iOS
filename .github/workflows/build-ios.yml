@@ -7,60 +7,40 @@ on:
 
 jobs:
   build:
-    # 依次尝试：macOS 26 (ARM) → macOS 26 (Intel) → macos-latest
-    # 前两个提供 Xcode 26 / iOS 26 SDK，满足项目 glassEffect 等 API 的编译要求
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        os: [ macos-26-arm64, macos-26, macos-latest ]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     timeout-minutes: 90
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show toolchain
+      - name: Toolchain info
         run: |
-          echo "Runner: ${{ matrix.os }}"
           xcode-select -p
-          xcodebuild -version || true
-          xcrun --sdk iphoneos --show-sdk-path || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version || echo "SDK not found"
           xcrun swift --version || true
           node --version || true
 
-      - name: Select newest Xcode
+      - name: Select newest available Xcode
         run: |
-          # 挑镜像里编号最高的 Xcode 26+
-          XCODE_APP=$(ls -d /Applications/Xcode_2[6-9]*.app 2>/dev/null | sort -V | tail -1)
+          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
           if [ -n "$XCODE_APP" ]; then
             echo "使用: $XCODE_APP"
             sudo xcode-select --switch "$XCODE_APP/Contents/Developer"
-          else
-            echo "::warning::未找到 Xcode 26+，使用默认: $(xcode-select -p)"
           fi
           xcodebuild -version
-
-      - name: Check iOS SDK version
-        run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-version || echo "0")
-          echo "iOS SDK: $SDK"
-          if [ "$(echo "$SDK < 26" | bc 2>/dev/null || echo 1)" = "1" ]; then
-            echo "::warning::iOS SDK 低于 26，编译可能因 glassEffect 等 API 失败"
-          fi
 
       - name: Install xtool
         run: |
           brew install xtool-org/tap/xtool
-          xtool --version || true
+          xtool --help | head -5 || true
 
-      - name: Build Rust dependency (Temari)
-        working-directory: .
+      - name: Build Rust dependency (Temari) if present
         continue-on-error: true
         run: |
           if [ -f tools/build-temari.sh ]; then
-            rustc --version || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            rustc --version || (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y)
             source "$HOME/.cargo/env" 2>/dev/null || true
             bash tools/build-temari.sh host || echo "::warning::host 构建失败"
             rustup target add aarch64-apple-ios || true
@@ -68,26 +48,22 @@ jobs:
           fi
 
       - name: Host tests (non-blocking)
-        working-directory: ios-native
         continue-on-error: true
-        run: |
-          swift test 2>&1 | tail -50 || echo "::warning::swift test 失败，继续打包"
+        working-directory: ios-native
+        run: swift test 2>&1 | tail -60 || echo "::warning::swift test 失败"
 
       - name: Build iOS app
         working-directory: ios-native
-        run: |
-          xtool dev build -c release
+        run: xtool dev build -c release
 
-      - name: Locate build output
+      - name: Locate output
         run: |
-          echo "=== 搜索 .app 产物 ==="
+          echo "=== .app 产物 ==="
           find . -name "*.app" -type d 2>/dev/null | head -20
-          echo "=== ios-native 目录 ==="
-          ls -la ios-native/ 2>/dev/null
-          echo "=== 可能的构建目录 ==="
-          find . -maxdepth 3 -type d \( -name "build" -o -name ".build" -o -name "release" -o -name "Release*" \) 2>/dev/null
+          echo "=== 构建目录 ==="
+          find . -maxdepth 4 -type d \( -name "build" -o -name ".build" -o -name "*Release*" \) 2>/dev/null | head -20
 
-      - name: Package to unsigned IPA
+      - name: Package unsigned IPA
         run: |
           mkdir -p out
           COUNT=0
@@ -98,19 +74,15 @@ jobs:
             rm -rf /tmp/payload && mkdir -p /tmp/payload/Payload
             cp -R "$app" /tmp/payload/Payload/
             ( cd /tmp/payload && zip -qry "$GITHUB_WORKSPACE/out/${name}-unsigned.ipa" Payload )
-            ( cd "$(dirname "$app")" && zip -qry "$GITHUB_WORKSPACE/out/${name}-app.zip" "$(basename "$app")" )
           done < <(find . -name "*.app" -type d -print0 2>/dev/null)
-          echo "共打包 $COUNT 个 .app"
-          if [ "$COUNT" = "0" ]; then
-            echo "::error::没有找到任何 .app 产物"
-            exit 1
-          fi
+          echo "共打包 $COUNT 个"
+          [ "$COUNT" = "0" ] && { echo "::error::未找到 .app 产物"; exit 1; }
           ls -lh out/
 
-      - name: Upload IPA
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LXMusic-iOS-unsigned-${{ matrix.os }}
+          name: LXMusic-iOS-unsigned
           path: out/
           retention-days: 30
           if-no-files-found: error
