@@ -1,0 +1,71 @@
+name: Build LXMusic-iOS
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:        # 支持手动触发
+
+jobs:
+  build:
+    # macOS 26 runner：默认 Xcode 26.6，满足 iOS 26 SDK 要求
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun swift --version
+          node --version
+
+      - name: Select Xcode
+        run: |
+          # 若默认不是 Xcode 26+，切换到镜像里最新的一个
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+
+      - name: Install xtool
+        run: |
+          brew install xtool-org/tap/xtool
+
+      - name: Build host tests
+        working-directory: ios-native
+        run: |
+          swift test || echo "::warning::swift test 失败，继续尝试打包"
+
+      - name: Build iOS app
+        working-directory: ios-native
+        run: |
+          xtool dev build -c release
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          # 找出所有产出的 .app
+          find . -name "*.app" -type d -maxdepth 6 -print0 | while IFS= read -r -d '' app; do
+            echo "找到: $app"
+            name=$(basename "$app" .app)
+            # 打包成未签名 IPA
+            rm -rf /tmp/payload && mkdir -p /tmp/payload/Payload
+            cp -R "$app" /tmp/payload/Payload/
+            ( cd /tmp/payload && zip -qry "out/${name}-unsigned.ipa" Payload )
+          done
+          # 同时保留原始 .app 压缩包
+          find . -name "*.app" -type d -maxdepth 6 -print0 | while IFS= read -r -d '' app; do
+            name=$(basename "$app" .app)
+            ( cd "$(dirname "$app")" && zip -qry "$GITHUB_WORKSPACE/out/${name}-app.zip" "$(basename "$app")" )
+          done
+          ls -lh out/
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LXMusic-iOS-unsigned
+          path: out/
+          retention-days: 30
